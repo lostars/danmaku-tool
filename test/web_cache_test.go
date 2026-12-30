@@ -9,18 +9,17 @@ import (
 
 func Test(t *testing.T) {
 	url := "http://localhost:8089/api/v1/1/search/anime?keyword=仙剑"
-	wg := sync.WaitGroup{}
-	for w := 0; w < 10; w++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
 			resp, err := http.Get(url)
 			if err != nil {
 				fmt.Println(err)
 				return
 			}
+			defer func() { _ = resp.Body.Close() }()
 			fmt.Println(resp.Status)
-		}(w)
+		})
 	}
 	wg.Wait()
 }
