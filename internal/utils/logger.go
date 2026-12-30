@@ -6,36 +6,69 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
-var logger *slog.Logger
+var (
+	globalLogger atomic.Pointer[slog.Logger]
+	debugEnabled atomic.Bool
+)
 
-func InfoLog(component string, msg string, args ...any) {
-	logger.Info(msg, append([]any{"component", component}, args...)...)
+func init() {
+	globalLogger.Store(slog.Default())
 }
 
-func DebugLog(component string, msg string, args ...any) {
-	logger.Debug(msg, append([]any{"component", component}, args...)...)
+func getLogger() *slog.Logger {
+	if l := globalLogger.Load(); l != nil {
+		return l
+	}
+	return slog.Default()
 }
 
-func ErrorLog(component string, msg string, args ...any) {
-	logger.Error(msg, append([]any{"component", component}, args...)...)
+// DebugEnabled reports whether debug logging is currently enabled.
+func DebugEnabled() bool {
+	return debugEnabled.Load()
 }
 
-func WarnLog(component string, msg string, args ...any) {
-	logger.Warn(msg, append([]any{"component", component}, args...)...)
+func prependComponent(component string, args []any) []any {
+	allArgs := make([]any, 0, len(args)+2)
+	allArgs = append(allArgs, "component", component)
+	allArgs = append(allArgs, args...)
+	return allArgs
+}
+
+func InfoLog(component, msg string, args ...any) {
+	getLogger().Info(msg, prependComponent(component, args)...)
+}
+
+func DebugLog(component, msg string, args ...any) {
+	if !debugEnabled.Load() {
+		return
+	}
+	getLogger().Debug(msg, prependComponent(component, args)...)
+}
+
+func ErrorLog(component, msg string, args ...any) {
+	getLogger().Error(msg, prependComponent(component, args)...)
+}
+
+func WarnLog(component, msg string, args ...any) {
+	getLogger().Warn(msg, prependComponent(component, args)...)
 }
 
 // InitLogger 允许重复初始化以适应不同场景日志输出
-func InitLogger(debug bool, json bool) {
-	var level = slog.LevelInfo
+func InitLogger(debug, jsonFormat bool) {
+	debugEnabled.Store(debug)
+	level := slog.LevelInfo
 	if debug {
 		level = slog.LevelDebug
 	}
 	options := &slog.HandlerOptions{
 		Level: level,
-		ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
+		ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
 			if attr.Key == slog.TimeKey {
 				formattedTime := attr.Value.Time().Format("2006-01-02 15:04:05")
 				return slog.String(slog.TimeKey, formattedTime)
@@ -44,34 +77,62 @@ func InitLogger(debug bool, json bool) {
 		},
 	}
 
-	if json {
-		logger = slog.New(slog.NewJSONHandler(os.Stdout, options))
+	if jsonFormat {
+		globalLogger.Store(slog.New(slog.NewJSONHandler(os.Stdout, options)))
 	} else {
-		logger = slog.New(&customTextHandler{
+		globalLogger.Store(slog.New(&customTextHandler{
+			mu:   &sync.Mutex{},
 			w:    os.Stdout,
 			opts: options,
-		})
+		}))
 	}
 }
 
 type customTextHandler struct {
-	*slog.TextHandler
-	w    io.Writer
-	opts *slog.HandlerOptions
+	mu     *sync.Mutex
+	w      io.Writer
+	opts   *slog.HandlerOptions
+	attrs  []slog.Attr
+	groups []string
 }
 
 func (h *customTextHandler) Handle(_ context.Context, r slog.Record) error {
 	var sb strings.Builder
-	prefix := fmt.Sprintf("%s %-5s %s", r.Time.Format("2006-01-02 15:04:05"), r.Level.String(), r.Message)
-	sb.WriteString(prefix)
-	r.Attrs(func(a slog.Attr) bool {
-		if a.Key != slog.TimeKey && a.Key != slog.LevelKey {
-			_, _ = fmt.Fprintf(&sb, " %s=%v", a.Key, a.Value)
+	sb.Grow(128)
+	sb.WriteString(r.Time.Format("2006-01-02 15:04:05"))
+	sb.WriteByte(' ')
+	lvl := r.Level.String()
+	sb.WriteString(lvl)
+	for i := len(lvl); i < 5; i++ {
+		sb.WriteByte(' ')
+	}
+	sb.WriteByte(' ')
+	sb.WriteString(r.Message)
+
+	prefix := ""
+	if len(h.groups) > 0 {
+		prefix = strings.Join(h.groups, ".") + "."
+	}
+	writeAttr := func(a slog.Attr) bool {
+		if a.Key == slog.TimeKey || a.Key == slog.LevelKey || a.Equal(slog.Attr{}) {
+			return true
 		}
+		sb.WriteByte(' ')
+		sb.WriteString(prefix)
+		sb.WriteString(a.Key)
+		sb.WriteByte('=')
+		_, _ = fmt.Fprint(&sb, a.Value.Resolve())
 		return true
-	})
+	}
+	for _, a := range h.attrs {
+		writeAttr(a)
+	}
+	r.Attrs(writeAttr)
 	sb.WriteByte('\n')
-	_, err := h.w.Write([]byte(sb.String()))
+
+	h.mu.Lock()
+	_, err := io.WriteString(h.w, sb.String())
+	h.mu.Unlock()
 	return err
 }
 
@@ -83,10 +144,20 @@ func (h *customTextHandler) Enabled(_ context.Context, level slog.Level) bool {
 	return level >= minLevel
 }
 
-func (h *customTextHandler) WithAttrs(_ []slog.Attr) slog.Handler {
-	return h
+func (h *customTextHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	if len(attrs) == 0 {
+		return h
+	}
+	cloned := *h
+	cloned.attrs = append(slices.Clone(h.attrs), attrs...)
+	return &cloned
 }
 
-func (h *customTextHandler) WithGroup(_ string) slog.Handler {
-	return h
+func (h *customTextHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	cloned := *h
+	cloned.groups = append(slices.Clone(h.groups), name)
+	return &cloned
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,105 +10,147 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var (
-	Version  string
-	ConfPath string
+// Version is injected at build time via -ldflags.
+var Version string
+
+const (
+	configPathEnv   = "DANMAKU_TOOL_CONFIG"
+	timeZoneEnv     = "TZ"
+	defaultTimezone = "Asia/Shanghai"
 )
 
-var danmakuConfig *DanmakuConfig
+// Load reads and parses the YAML configuration file and builds O(1) lookup indexes.
+func Load(path string) (*DanmakuConfig, error) {
+	data, resolvedPath, err := readConfigFile(path)
+	if err != nil {
+		return nil, err
+	}
 
-func Init(path string) {
-	if danmakuConfig != nil {
-		return
+	var cfg DanmakuConfig
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", resolvedPath, err)
 	}
-	var file = loadDefaultConfig(path)
-	if file == nil {
-		panic("danmaku config file load failed")
-	}
-	if err := yaml.Unmarshal(file, &danmakuConfig); err != nil {
-		panic(err.Error())
-	}
-	// init tz
-	if danmakuConfig.Timezone == "" {
-		if p := os.Getenv(timeZoneEnv); p != "" {
-			danmakuConfig.Timezone = p
+	cfg.ConfPath = resolvedPath
+
+	if cfg.Timezone == "" {
+		if tz := os.Getenv(timeZoneEnv); tz != "" {
+			cfg.Timezone = tz
 		} else {
-			danmakuConfig.Timezone = "Asia/Shanghai"
+			cfg.Timezone = defaultTimezone
 		}
 	}
-	if danmakuConfig.DanDan.DisableAuth {
+
+	if cfg.DanDan.DisableAuth {
 		fmt.Println("dandan API authentication is DISABLED!!!")
 	}
-	// init replace rules
-	titleMatchRules = make(map[string]*TitleMatchRule, len(danmakuConfig.Tokenizer.TitleMatchList))
-	for _, r := range danmakuConfig.Tokenizer.TitleMatchList {
-		titleMatchRules[r.Title+"\x00"+r.Platform] = &r
+
+	cfg.BuildIndexes()
+	return &cfg, nil
+}
+
+// BuildIndexes builds internal O(1) lookup maps from slices in the config.
+func (c *DanmakuConfig) BuildIndexes() {
+	c.platformMap = make(map[string]*PlatformConfig, len(c.Platforms))
+	for i := range c.Platforms {
+		c.platformMap[c.Platforms[i].Name] = &c.Platforms[i]
 	}
-	// init year match rules
-	yearMatchRules = make(map[string]*YearMatchRule, len(danmakuConfig.Tokenizer.YearMatchList))
-	for _, y := range danmakuConfig.Tokenizer.YearMatchList {
-		yearMatchRules[y.Title] = &y
+
+	c.tokenSet = make(map[string]struct{}, len(c.Server.Tokens))
+	for _, t := range c.Server.Tokens {
+		c.tokenSet[t] = struct{}{}
+	}
+
+	c.titleMatchRules = make(map[string]*TitleMatchRule, len(c.Tokenizer.TitleMatchList))
+	for i := range c.Tokenizer.TitleMatchList {
+		r := &c.Tokenizer.TitleMatchList[i]
+		c.titleMatchRules[r.Title+"\x00"+r.Platform] = r
+	}
+
+	c.yearMatchRules = make(map[string][]*YearMatchRule, len(c.Tokenizer.YearMatchList))
+	for i := range c.Tokenizer.YearMatchList {
+		y := &c.Tokenizer.YearMatchList[i]
+		c.yearMatchRules[y.Title] = append(c.yearMatchRules[y.Title], y)
 	}
 }
 
-func MatchTitleRule(title string, platform string) *TitleMatchRule {
-	return titleMatchRules[title+"\x00"+platform]
-}
-
-func MatchYearRule(title string) *YearMatchRule {
-	return yearMatchRules[title]
-}
-
-var titleMatchRules map[string]*TitleMatchRule
-var yearMatchRules map[string]*YearMatchRule
-
-func GetConfig() *DanmakuConfig {
-	return danmakuConfig
-}
-
-const configPathEnv = "DANMAKU_TOOL_CONFIG"
-const timeZoneEnv = "TZ"
-
-func loadFromPath(path string) []byte {
-	file, err := os.ReadFile(path)
-	if err != nil {
-		panic(err)
-	}
-	ConfPath = path
-	return file
-}
-
-func loadDefaultConfig(path string) []byte {
-	// load from cmd parameter
+func readConfigFile(path string) ([]byte, string, error) {
 	if path != "" {
-		return loadFromPath(path)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, "", fmt.Errorf("read config %s: %w", path, err)
+		}
+		return data, path, nil
 	}
-	// load from env
+
 	if p := os.Getenv(configPathEnv); p != "" {
-		return loadFromPath(p)
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, "", fmt.Errorf("read config from %s (%s): %w", configPathEnv, p, err)
+		}
+		return data, p, nil
 	}
-	if home, _ := os.UserHomeDir(); home != "" {
-		// load from user home .config/danmaku-tool/config.yaml
-		CfgPath := filepath.Join(home, ".config", "danmaku-tool", "config.yaml")
-		return loadFromPath(CfgPath)
+
+	var candidates []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".config", "danmaku-tool", "config.yaml"))
 	}
-	if execPath, _ := os.Executable(); execPath != "" {
-		CfgPath := filepath.Join(filepath.Dir(execPath), "config.yaml")
-		return loadFromPath(CfgPath)
+	if execPath, err := os.Executable(); err == nil && execPath != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(execPath), "config.yaml"))
 	}
-	return nil
+
+	for _, candidate := range candidates {
+		data, err := os.ReadFile(candidate)
+		if err == nil {
+			return data, candidate, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, "", fmt.Errorf("read config %s: %w", candidate, err)
+		}
+	}
+
+	return nil, "", errors.New("danmaku config file not found")
 }
 
-func GetPlatformConfig(platform string) *PlatformConfig {
-	for _, v := range GetConfig().Platforms {
-		if v.Name == platform {
-			return &v
+// GetPlatformConfig returns the platform configuration by name in O(1).
+func (c *DanmakuConfig) GetPlatformConfig(platform string) *PlatformConfig {
+	if c == nil {
+		return nil
+	}
+	return c.platformMap[platform]
+}
+
+// ValidToken checks whether token is authorized in O(1).
+func (c *DanmakuConfig) ValidToken(token string) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.tokenSet[token]
+	return ok
+}
+
+// MatchTitleRule finds a title replacement rule by title and platform in O(1).
+func (c *DanmakuConfig) MatchTitleRule(title, platform string) *TitleMatchRule {
+	if c == nil {
+		return nil
+	}
+	return c.titleMatchRules[title+"\x00"+platform]
+}
+
+// MatchYearRule finds the first matching year override rule by title and seasonID.
+func (c *DanmakuConfig) MatchYearRule(title string, seasonID int) *YearMatchRule {
+	if c == nil {
+		return nil
+	}
+	for _, y := range c.yearMatchRules[title] {
+		if y.Season == nil || *y.Season < 0 || seasonID == *y.Season {
+			return y
 		}
 	}
 	return nil
 }
 
 type DanmakuConfig struct {
+	ConfPath  string           `yaml:"-"`
 	Timezone  string           `yaml:"timezone"`
 	Debug     bool             `yaml:"debug"`
 	SavePath  string           `yaml:"save-path"`
@@ -117,6 +160,11 @@ type DanmakuConfig struct {
 	Emby      EmbyConfig       `yaml:"emby"`
 	Server    ServerConfig     `yaml:"server"`
 	Tokenizer TokenizerConfig  `yaml:"tokenizer"`
+
+	platformMap     map[string]*PlatformConfig
+	tokenSet        map[string]struct{}
+	titleMatchRules map[string]*TitleMatchRule
+	yearMatchRules  map[string][]*YearMatchRule
 }
 
 type DandanConfig struct {
@@ -124,10 +172,6 @@ type DandanConfig struct {
 	Mode         string `yaml:"mode"`
 	Timeout      int    `yaml:"timeout"`
 	DisableAuth  bool   `yaml:"disable-auth"` // 是否禁用API验证
-}
-
-func GetDandan() *DandanConfig {
-	return &GetConfig().DanDan
 }
 
 type TokenizerConfig struct {
@@ -151,7 +195,7 @@ type TitleMatchRule struct {
 
 type Rematch struct {
 	Platform string `yaml:"platform"`
-	MediaId  string `yaml:"media-id"`
+	MediaID  string `yaml:"media-id"`
 	Targets  []struct {
 		Item   string `yaml:"item"`
 		Union  bool   `yaml:"union"`
@@ -163,17 +207,17 @@ type Rematch struct {
 	} `yaml:"episodes"`
 }
 
-func (t TokenizerConfig) MediaRematch(platform string, mediaId string, seasonId int) bool {
-	if platform == "" || mediaId == "" {
+func (t TokenizerConfig) MediaRematch(platform, mediaID string, seasonID int) bool {
+	if platform == "" || mediaID == "" {
 		return false
 	}
 	for _, re := range t.Rematch {
-		if len(re.Targets) > 0 && mediaId == re.MediaId {
+		if len(re.Targets) > 0 && mediaID == re.MediaID {
 			return true
 		}
-		if re.Platform == platform && mediaId == re.MediaId {
+		if re.Platform == platform && mediaID == re.MediaID {
 			for _, ep := range re.Episodes {
-				if ep.Season == seasonId {
+				if ep.Season == seasonID {
 					return true
 				}
 			}
@@ -183,7 +227,7 @@ func (t TokenizerConfig) MediaRematch(platform string, mediaId string, seasonId 
 }
 
 type EmbyConfig struct {
-	Url   string `yaml:"url"`
+	URL   string `yaml:"url"`
 	User  string `yaml:"user"`
 	Token string `yaml:"token"`
 }

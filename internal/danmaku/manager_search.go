@@ -1,55 +1,48 @@
 package danmaku
 
 import (
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/utils"
-	"fmt"
-	"sort"
+	"cmp"
+	"context"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"danmaku-tool/internal/config"
+	"danmaku-tool/internal/utils"
 )
 
 const searchMediaC = "search_media"
 
-func MatchMedia(param MatchParam) []*Media {
+func (m *Manager) MatchMedia(ctx context.Context, param MatchParam) []*Media {
 	start := time.Now()
 	// 如果未设置季信息，则从标题中解析
-	if param.SeasonId < 0 {
-		param.SeasonId = MatchSeason(param.Title)
+	if param.SeasonID < 0 {
+		param.SeasonID = MatchSeason(param.Title)
 	}
 	// 如果是搜索模式则默认不匹配年份
 	matchYear := param.Mode != Search
-	y := config.MatchYearRule(param.Title)
-	if y != nil {
+	if y := m.cfg.MatchYearRule(param.Title, param.SeasonID); y != nil {
 		// 如果手动设置了年份匹配 则跳过从元数据获取年份
-		match := false
-		if y.Season != nil && *y.Season >= 0 {
-			if param.SeasonId == *y.Season {
-				match = true
-			}
-		} else {
-			match = true
-		}
-		if match {
-			utils.InfoLog(searchMediaC, fmt.Sprintf("%s matched year-match-list", param.Title), "year", y.Year, "season", y.Season)
-			matchYear = false
-			param.ProductionYear = y.Year
-		}
+		utils.InfoLog(searchMediaC, "matched year-match-list", "title", param.Title, "year", y.Year, "season", y.Season)
+		matchYear = false
+		param.ProductionYear = y.Year
 	}
 	// 预处理标题
 	param.Title = ClearTitleAndSeason(param.Title)
 	// 从元数据提供商获取年份信息
 	if matchYear {
-		for _, meta := range adapter.metadata {
-			year, err := meta.Year(param.Title, strconv.FormatInt(int64(param.SeasonId), 10))
+		seasonStr := strconv.FormatInt(int64(param.SeasonID), 10)
+		for _, meta := range m.MetadataServices() {
+			year, err := meta.Year(ctx, param.Title, seasonStr)
 			if err != nil {
 				utils.ErrorLog(searchMediaC, err.Error())
 			}
 			if year > 0 {
 				param.ProductionYear = year
-				utils.InfoLog(searchMediaC, fmt.Sprintf("%s matched year", param.Title), "year", year, "source", meta.Source())
+				utils.InfoLog(searchMediaC, "matched year", "title", param.Title, "year", year, "source", meta.Source())
 				// 匹配到一个即可
 				break
 			}
@@ -58,26 +51,27 @@ func MatchMedia(param MatchParam) []*Media {
 	preprocessCost := time.Since(start).Milliseconds()
 
 	start = time.Now()
-	ch := make(chan []*Media, len(adapter.scrapers))
-	wg := sync.WaitGroup{}
-	wg.Add(len(adapter.scrapers))
-	for _, s := range adapter.scrapers {
+	scrapers := m.Scrapers()
+	ch := make(chan []*Media, len(scrapers))
+	var wg sync.WaitGroup
+	wg.Add(len(scrapers))
+	for _, s := range scrapers {
 		go func(scraper Scraper) {
 			defer wg.Done()
 			// 并发 复制参数进行处理
 			searchParam := param
-			searchParam.CheckEm = s.CheckEm()
+			searchParam.CheckEm = scraper.CheckEm()
 			searchParam.Platform = scraper.Platform()
 
-			start := time.Now()
-			media, err := scraper.Match(searchParam)
+			matchStart := time.Now()
+			media, err := scraper.Match(ctx, searchParam)
 			if err != nil {
 				utils.ErrorLog(searchMediaC, err.Error(), "platform", scraper.Platform(), "title", param.Title)
 				return
 			}
-			utils.InfoLog(searchMediaC, fmt.Sprintf("[%s] match done", s.Platform()), "cost_ms", time.Since(start).Milliseconds())
+			utils.InfoLog(searchMediaC, "match done", "platform", scraper.Platform(), "cost_ms", time.Since(matchStart).Milliseconds())
 			if len(media) < 1 {
-				utils.DebugLog(searchMediaC, fmt.Sprintf("[%s] match no result", s.Platform()))
+				utils.DebugLog(searchMediaC, "match no result", "platform", scraper.Platform())
 			}
 			ch <- media
 		}(s)
@@ -87,30 +81,32 @@ func MatchMedia(param MatchParam) []*Media {
 		close(ch)
 	}()
 
-	var result = make([]*Media, 0, 100)
-	for m := range ch {
-		for _, media := range m {
+	result := make([]*Media, 0, 32)
+	for batch := range ch {
+		for _, media := range batch {
 			// 过滤掉没有ep的剧集
 			if len(media.Episodes) < 1 && media.EpisodeCount <= 0 {
 				continue
 			}
 			// 剧集匹配规则
-			if param.SeasonId >= 0 {
-				rematch(media, param)
+			if param.SeasonID >= 0 {
+				m.rematch(ctx, media, param)
 			}
 			result = append(result, media)
 		}
 	}
 	matchCost := time.Since(start).Milliseconds()
 
-	// 结果排序
-	sort.Slice(result, func(i, j int) bool {
-		a := config.GetPlatformConfig(string(result[i].Platform))
-		b := config.GetPlatformConfig(string(result[j].Platform))
-		if a != nil && b != nil {
-			return a.Priority < b.Priority
+	// 结果稳定排序，按平台优先级升序
+	slices.SortStableFunc(result, func(a, b *Media) int {
+		pa, pb := math.MaxInt, math.MaxInt
+		if cfgA := m.cfg.GetPlatformConfig(string(a.Platform)); cfgA != nil {
+			pa = cfgA.Priority
 		}
-		return false
+		if cfgB := m.cfg.GetPlatformConfig(string(b.Platform)); cfgB != nil {
+			pb = cfgB.Priority
+		}
+		return cmp.Compare(pa, pb)
 	})
 
 	utils.DebugLog(searchMediaC, "media match finished",
@@ -121,17 +117,20 @@ func MatchMedia(param MatchParam) []*Media {
 	return result
 }
 
-func rematch(media *Media, param MatchParam) {
-	for _, re := range config.GetConfig().Tokenizer.Rematch {
+func (m *Manager) rematch(ctx context.Context, media *Media, param MatchParam) {
+	if m.cfg == nil {
+		return
+	}
+	for _, re := range m.cfg.Tokenizer.Rematch {
 		if re.Platform != string(media.Platform) {
 			continue
 		}
-		if re.MediaId != media.Id {
-			scraper := GetScraper(string(media.Platform))
+		if re.MediaID != media.ID {
+			scraper := m.GetScraper(string(media.Platform))
 			// 支持iqiyi字符串id配置
-			if parser, ok := scraper.(MediaIdParser); ok {
-				number := parser.ParseNumber(re.MediaId)
-				if number <= 0 || media.Id != strconv.FormatInt(number, 10) {
+			if parser, ok := scraper.(MediaIDParser); ok {
+				number := parser.ParseNumber(re.MediaID)
+				if number <= 0 || media.ID != strconv.FormatInt(number, 10) {
 					continue
 				}
 			} else {
@@ -139,12 +138,12 @@ func rematch(media *Media, param MatchParam) {
 			}
 		}
 		if len(re.Targets) > 0 {
-			targetMatch(media, re, param)
+			m.targetMatch(ctx, media, re, param)
 			return
 		}
 
 		for _, epMatch := range re.Episodes {
-			if epMatch.Season != param.SeasonId {
+			if epMatch.Season != param.SeasonID {
 				continue
 			}
 			matches := strings.Split(epMatch.Episode, ",")
@@ -152,34 +151,32 @@ func rematch(media *Media, param MatchParam) {
 				return
 			}
 
-			var eps = make([]*MediaEpisode, 0, len(media.Episodes))
+			eps := make([]*MediaEpisode, 0, len(media.Episodes))
 			index := int64(1)
 			for _, match := range matches {
 				start, end, ok := rangeMatch(match)
 				for i, ep := range media.Episodes {
-					epId, err := strconv.ParseInt(ep.EpisodeId, 10, 64)
+					epID, err := strconv.ParseInt(ep.EpisodeID, 10, 64)
 					if err != nil {
-						epId = int64(i + 1)
+						epID = int64(i + 1)
 					}
 					if ok {
-						if epId >= start && epId <= end {
+						if epID >= start && epID <= end {
 							eps = append(eps, &MediaEpisode{
-								Id:        ep.Id,
-								EpisodeId: strconv.FormatInt(index, 10),
+								ID:        ep.ID,
+								EpisodeID: strconv.FormatInt(index, 10),
 								Title:     ep.Title,
 							})
 							index++
 						}
-					} else {
-						if strconv.FormatInt(epId, 10) == match {
-							eps = append(eps, &MediaEpisode{
-								Id:        ep.Id,
-								EpisodeId: strconv.FormatInt(index, 10),
-								Title:     ep.Title,
-							})
-							index++
-							break
-						}
+					} else if strconv.FormatInt(epID, 10) == match {
+						eps = append(eps, &MediaEpisode{
+							ID:        ep.ID,
+							EpisodeID: strconv.FormatInt(index, 10),
+							Title:     ep.Title,
+						})
+						index++
+						break
 					}
 				}
 			}
@@ -190,25 +187,24 @@ func rematch(media *Media, param MatchParam) {
 	}
 }
 
-func targetMatch(media *Media, re config.Rematch, param MatchParam) {
-
+func (m *Manager) targetMatch(ctx context.Context, media *Media, re config.Rematch, param MatchParam) {
 	itemData := make([]map[int]int64, 0, len(re.Targets))
 	target := -1
 	union := false
 	for i, item := range re.Targets {
-		metadata := GetMetadata(item.Source)
+		metadata := m.GetMetadata(item.Source)
 		if metadata == nil {
-			utils.ErrorLog(searchMediaC, fmt.Sprintf("[%s] source not found", item.Source))
+			utils.ErrorLog(searchMediaC, "metadata source not found", "source", item.Source)
 			continue
 		}
-		if eps, e := metadata.Episodes(item.Item); e == nil && len(eps) > 0 {
-			itemMap := map[int]int64{}
+		if eps, err := metadata.Episodes(ctx, item.Item); err == nil && len(eps) > 0 {
+			itemMap := make(map[int]int64)
 			for _, s := range eps {
 				if target < 0 && ClearTitleAndSeason(s.Title) == param.Title {
 					target = i
 					union = item.Union
 				}
-				itemMap[s.SeasonId] = itemMap[s.SeasonId] + 1
+				itemMap[s.SeasonID]++
 			}
 			itemData = append(itemData, itemMap)
 		}
@@ -219,25 +215,29 @@ func targetMatch(media *Media, re config.Rematch, param MatchParam) {
 
 	var start, end int64
 	preCount := int64(0)
-	sort.Slice(itemData, func(i, j int) bool {
-		return i < j
-	})
 outer:
 	for i, d := range itemData {
-		var seasons = make([]int64, len(d)+1)
+		maxSeason := 0
+		for k := range d {
+			if k > maxSeason {
+				maxSeason = k
+			}
+		}
+		seasons := make([]int64, maxSeason+1)
 		for k, v := range d {
-			seasons[k] = v
+			if k >= 0 {
+				seasons[k] = v
+			}
 		}
 		if i == target {
 			for s, v := range seasons {
-				if param.SeasonId == s {
+				if param.SeasonID == s {
 					end = start + v
 					start++
 					break outer
-				} else {
-					start += v
-					preCount += v
 				}
+				start += v
+				preCount += v
 			}
 		} else {
 			for _, v := range seasons {
@@ -248,48 +248,53 @@ outer:
 	if end <= 0 {
 		return
 	}
-	var eps = make([]*MediaEpisode, 0, end-start+1)
+	eps := make([]*MediaEpisode, 0, max(end-start+1, 0))
 	index := preCount + 1
 	preIndex := int64(0)
 	for _, ep := range media.Episodes {
-		epId, err := strconv.ParseInt(ep.EpisodeId, 10, 64)
+		epID, err := strconv.ParseInt(ep.EpisodeID, 10, 64)
 		if err != nil {
 			return
 		}
-		if epId >= start && epId <= end {
-			id := epId
+		if epID >= start && epID <= end {
+			id := epID
 			if union {
 				// 处理漏集
-				if preIndex > 0 && epId-preIndex > 1 {
-					id = index + epId - preIndex
+				if preIndex > 0 && epID-preIndex > 1 {
+					id = index + epID - preIndex
 				} else {
 					id = index
 				}
 				index++
-				preIndex = epId
+				preIndex = epID
 			}
 			eps = append(eps, &MediaEpisode{
-				Id:        ep.Id,
-				EpisodeId: strconv.FormatInt(id, 10),
+				ID:        ep.ID,
+				EpisodeID: strconv.FormatInt(id, 10),
 				Title:     ep.Title,
 			})
 		}
 	}
-	msg := fmt.Sprintf("targets match %s %s", media.Title, media.Id)
-	utils.DebugLog(searchMediaC, msg, "start", start, "end", end, "index", index, "target", target)
+	utils.DebugLog(searchMediaC, "targets match",
+		"title", media.Title,
+		"id", media.ID,
+		"start", start,
+		"end", end,
+		"index", index,
+		"target", target)
 	media.Episodes = eps
 }
 
 func rangeMatch(match string) (int64, int64, bool) {
-	ranges := strings.Split(match, "-")
-	if len(ranges) != 2 {
+	left, right, ok := strings.Cut(match, "-")
+	if !ok || strings.ContainsRune(right, '-') {
 		return 0, 0, false
 	}
-	start, err := strconv.ParseInt(ranges[0], 10, 64)
+	start, err := strconv.ParseInt(left, 10, 64)
 	if err != nil {
 		return 0, 0, false
 	}
-	end, err := strconv.ParseInt(ranges[1], 10, 64)
+	end, err := strconv.ParseInt(right, 10, 64)
 	if err != nil {
 		return 0, 0, false
 	}

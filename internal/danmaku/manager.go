@@ -1,9 +1,16 @@
 package danmaku
 
 import (
+	"context"
+	"maps"
 	"net/http"
+	"slices"
+	"sync"
 
 	"github.com/go-co-op/gocron/v2"
+
+	"danmaku-tool/internal/config"
+	"danmaku-tool/internal/utils"
 )
 
 type MediaType string
@@ -17,7 +24,7 @@ type Media struct {
 	Type         MediaType
 	InternalType string // 平台内部 媒体类型 使用该类型来转换到应用内类型 和 dandan api类型
 	TypeDesc     string // 类型描述 TV动画 / 综艺
-	Id           string // 存储平台实际id
+	ID           string // 存储平台实际id
 	Title        string
 	Desc         string
 	Cover        string
@@ -29,28 +36,29 @@ type Media struct {
 }
 
 type MediaEpisode struct {
-	Id        string // 存储平台实际的id
-	EpisodeId string // 第几话
+	ID        string // 存储平台实际的id
+	EpisodeID string // 第几话
 	Title     string
 
-	SeasonId int
+	SeasonID int
 }
 
 type PlatformClient struct {
 	MaxWorker  int
 	Cookie     string
-	HttpClient *http.Client
+	HTTPClient *http.Client
 	Disabled   bool
+	ua         string
 }
 
 type Scraper interface {
 	// Scrape 抓取并保存弹幕 各个平台视频id/剧集id 看各自实现
-	Scrape(id string) error
+	Scrape(ctx context.Context, id string) error
 	// GetDanmaku 实时获取平台弹幕 id是各自平台的视频id
-	GetDanmaku(id string) ([]*StandardDanmaku, error)
-	Media(id string) (*Media, error)
+	GetDanmaku(ctx context.Context, id string) ([]*StandardDanmaku, error)
+	Media(ctx context.Context, id string) (*Media, error)
 	// Match 匹配剧集信息，如果是剧集，会获取ep信息同时返回
-	Match(param MatchParam) ([]*Media, error)
+	Match(ctx context.Context, param MatchParam) ([]*Media, error)
 	// CheckEm 是否检查搜索结果em标签
 	CheckEm() bool
 	Platform() Platform
@@ -63,7 +71,7 @@ type MediaTypeParser interface {
 	TypeDesc(internalType string) string
 }
 
-type MediaIdParser interface {
+type MediaIDParser interface {
 	// ParseNumber 将字符串id转换成数字id，<=0 则失败
 	ParseNumber(id string) int64
 }
@@ -71,10 +79,15 @@ type MediaIdParser interface {
 type MetadataService interface {
 	Source() Source
 	// Episodes 获取所有ep
-	Episodes(id string) ([]*MediaEpisode, error)
+	Episodes(ctx context.Context, id string) ([]*MediaEpisode, error)
 	// Year 搜索获取媒体年份 如果传入了季id则获取对应季的年份 季节只有多余1季的才获取季节年份
 	// 默认只返回第一个搜索结果的年份
-	Year(name string, seasonId string) (int, error)
+	Year(ctx context.Context, name, seasonID string) (int, error)
+}
+
+// Pinger can be implemented by metadata services or scrapers to support async connectivity checks.
+type Pinger interface {
+	Ping(ctx context.Context) error
 }
 
 type Job interface {
@@ -86,10 +99,11 @@ type SerializerData struct {
 	FullPath, Filename  string
 	Data                []*StandardDanmaku
 	DurationInMills     int64
-	SeasonId, EpisodeId string
+	SeasonID, EpisodeID string
 	// ass 文件用
 	ResX, ResY int // 视频分辨率
 }
+
 type DataSerializer interface {
 	Serialize(data *SerializerData) error
 	Deserialize(file string) ([]*StandardDanmaku, error)
@@ -100,27 +114,6 @@ const (
 	XMLSerializer = "xml"
 	ASSSerializer = "ass"
 )
-
-type Finalizer interface {
-	Finalize() error
-}
-
-// ServerInitializer 初始化server操作，实现该接口并注册 Register 即可
-type ServerInitializer interface {
-	ServerInit() error
-	// Priority 初始化优先级 越小的越在前 注意 AsyncServerInitializer 不保证顺序
-	Priority() int
-}
-
-// AsyncServerInitializer 异步初始化server操作，实现该接口并注册 Register 即可
-type AsyncServerInitializer interface {
-	ServerInitializer
-	AsyncInit() error
-}
-
-type Initializer interface {
-	Init() error
-}
 
 // https://api.dandanplay.net/swagger/index.html#/%E5%BC%B9%E5%B9%95/Comment_GetComment
 // p 出现时间,模式,颜色,用户ID
@@ -142,7 +135,7 @@ type MatchParam struct {
 	// 视频时长
 	DurationSeconds int64
 	// 季 集 数字id，默认为-1，代表无季集信息
-	SeasonId, EpisodeId int
+	SeasonID, EpisodeID int
 	// 电影或者剧集数字年份
 	ProductionYear int
 	// 用于搜索的标题 用于直接搜索无需再次处理
@@ -156,119 +149,231 @@ type MatchParam struct {
 }
 
 type InternalMatchParam struct {
-	MediaId string
+	MediaID string
 	Title   string
 	Year    int
 }
 
-const WhiteColor = 16777215
-
-const NormalMode = 1
-const BottomMode = 4
-const TopMode = 5
-
-type manager struct {
-	platforms          []Scraper
-	scrapers           []Scraper
-	metadata           []MetadataService
-	initializers       []Initializer
-	serverInitializers []ServerInitializer
-	serializers        map[string]DataSerializer
-	finalizers         []Finalizer
-	jobs               []Job
-}
-
-var adapter = &manager{
-	serializers: map[string]DataSerializer{},
-}
-
-func GetScraper(platform string) Scraper {
-	for _, v := range adapter.scrapers {
-		if string(v.Platform()) == platform {
-			return v
-		}
-	}
-	return nil
-}
-
-func GetMetadata(src string) MetadataService {
-	for _, v := range adapter.metadata {
-		if string(v.Source()) == src {
-			return v
-		}
-	}
-	return nil
-}
-
-func Initializers() []Initializer {
-	return adapter.initializers
-}
-
-func Finalizers() []Finalizer {
-	return adapter.finalizers
-}
-
-func ServerInitializers() []ServerInitializer {
-	return adapter.serverInitializers
-}
-
-func Jobs() []Job {
-	return adapter.jobs
-}
-
-func Platforms() []string {
-	var platforms []string
-	for _, p := range adapter.platforms {
-		platforms = append(platforms, string(p.Platform()))
-	}
-	return platforms
-}
-
-func ValidPlatform(platform string) bool {
-	for _, p := range adapter.platforms {
-		if string(p.Platform()) == platform {
-			return true
-		}
-	}
-	return false
-}
-
-func RegisterScraper(scraper Scraper) {
-	reg(&adapter.scrapers, scraper)
-}
-
-func RegisterMetadata(metadata MetadataService) {
-	reg(&adapter.metadata, metadata)
-}
-
-func RegisterFinalizer(finalizer Finalizer) {
-	reg(&adapter.finalizers, finalizer)
-}
-
-func Register(i interface{}) {
-	reg(&adapter.platforms, i)
-	reg(&adapter.jobs, i)
-	reg(&adapter.serverInitializers, i)
-	reg(&adapter.initializers, i)
-}
-
-func reg[T any](list *[]T, i interface{}) {
-	if v, ok := i.(T); ok {
-		*list = append(*list, v)
-	}
-}
+const (
+	WhiteColor = 16777215
+	NormalMode = 1
+	BottomMode = 4
+	TopMode    = 5
+)
 
 type Platform string
 
 const (
-	Bilibili = "bilibili"
-	Tencent  = "tencent"
-	Youku    = "youku"
-	Iqiyi    = "iqiyi"
+	Bilibili Platform = "bilibili"
+	Tencent  Platform = "tencent"
+	Youku    Platform = "youku"
+	Iqiyi    Platform = "iqiyi"
 )
 
 type Source string
 
 const (
-	Emby = "emby"
+	Emby Source = "emby"
 )
+
+// PlatformFactory creates a platform Scraper instance for a Manager.
+// Returning (nil, nil) indicates the platform is unconfigured or disabled.
+type PlatformFactory func(ctx context.Context, m *Manager) (Scraper, error)
+
+// MetadataFactory creates a MetadataService instance for a Manager.
+// Returning (nil, nil) indicates the metadata provider is unconfigured.
+type MetadataFactory func(cfg *config.DanmakuConfig) (MetadataService, error)
+
+var (
+	factoryMu         sync.RWMutex
+	platformFactories = make(map[Platform]PlatformFactory)
+	platformOrder     []Platform
+	metadataFactories = make(map[Source]MetadataFactory)
+	metadataOrder     []Source
+)
+
+// RegisterPlatformFactory registers a platform plugin factory (called from platform init()).
+func RegisterPlatformFactory(platform Platform, factory PlatformFactory) {
+	factoryMu.Lock()
+	defer factoryMu.Unlock()
+	if _, exists := platformFactories[platform]; !exists {
+		platformOrder = append(platformOrder, platform)
+	}
+	platformFactories[platform] = factory
+}
+
+// RegisterMetadataFactory registers a metadata plugin factory (called from metadata init()).
+func RegisterMetadataFactory(source Source, factory MetadataFactory) {
+	factoryMu.Lock()
+	defer factoryMu.Unlock()
+	if _, exists := metadataFactories[source]; !exists {
+		metadataOrder = append(metadataOrder, source)
+	}
+	metadataFactories[source] = factory
+}
+
+// Platforms returns all registered platform names.
+func Platforms() []string {
+	factoryMu.RLock()
+	defer factoryMu.RUnlock()
+	res := make([]string, 0, len(platformOrder))
+	for _, p := range platformOrder {
+		res = append(res, string(p))
+	}
+	return res
+}
+
+// ValidPlatform reports whether a platform plugin is registered.
+func ValidPlatform(platform string) bool {
+	factoryMu.RLock()
+	defer factoryMu.RUnlock()
+	_, ok := platformFactories[Platform(platform)]
+	return ok
+}
+
+// Manager holds isolated, thread-safe runtime instances of scrapers, metadata providers,
+// serializers, and scheduled jobs for a single application instance.
+type Manager struct {
+	mu           sync.RWMutex
+	cfg          *config.DanmakuConfig
+	scrapers     map[Platform]Scraper
+	scraperList  []Scraper
+	metadata     map[Source]MetadataService
+	metadataList []MetadataService
+	serializers  map[string]DataSerializer
+	jobs         []Job
+	pingers      []Pinger
+}
+
+// NewManager creates a Manager pre-populated with default XML and ASS serializers.
+func NewManager(cfg *config.DanmakuConfig) *Manager {
+	m := &Manager{
+		cfg:         cfg,
+		scrapers:    make(map[Platform]Scraper),
+		metadata:    make(map[Source]MetadataService),
+		serializers: make(map[string]DataSerializer, 2),
+	}
+	m.RegisterSerializer(&DataXMLPersist{Indent: true})
+	m.RegisterSerializer(&DataAssPersist{})
+	return m
+}
+
+func (m *Manager) Config() *config.DanmakuConfig {
+	return m.cfg
+}
+
+// InitPlatforms instantiates all registered platform factories.
+// Failures for individual platforms are logged so other platforms continue working.
+func (m *Manager) InitPlatforms(ctx context.Context) {
+	factoryMu.RLock()
+	order := slices.Clone(platformOrder)
+	factories := maps.Clone(platformFactories)
+	factoryMu.RUnlock()
+
+	for _, p := range order {
+		s, err := factories[p](ctx, m)
+		if err != nil {
+			utils.ErrorLog("manager", err.Error(), "platform", p)
+			continue
+		}
+		if s != nil {
+			m.RegisterScraper(s)
+		}
+	}
+}
+
+// InitMetadata instantiates all registered metadata factories synchronously.
+func (m *Manager) InitMetadata() {
+	factoryMu.RLock()
+	order := slices.Clone(metadataOrder)
+	factories := maps.Clone(metadataFactories)
+	factoryMu.RUnlock()
+
+	for _, src := range order {
+		meta, err := factories[src](m.cfg)
+		if err != nil {
+			utils.ErrorLog("manager", err.Error(), "source", src)
+			continue
+		}
+		if meta != nil {
+			m.RegisterMetadata(meta)
+		}
+	}
+}
+
+func (m *Manager) RegisterScraper(scraper Scraper) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := scraper.Platform()
+	if _, exists := m.scrapers[p]; !exists {
+		m.scraperList = append(m.scraperList, scraper)
+	}
+	m.scrapers[p] = scraper
+	if j, ok := scraper.(Job); ok {
+		m.jobs = append(m.jobs, j)
+	}
+	if pinger, ok := scraper.(Pinger); ok {
+		m.pingers = append(m.pingers, pinger)
+	}
+}
+
+func (m *Manager) RegisterMetadata(meta MetadataService) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := meta.Source()
+	if _, exists := m.metadata[s]; !exists {
+		m.metadataList = append(m.metadataList, meta)
+	}
+	m.metadata[s] = meta
+	if pinger, ok := meta.(Pinger); ok {
+		m.pingers = append(m.pingers, pinger)
+	}
+}
+
+func (m *Manager) RegisterSerializer(serializer DataSerializer) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.serializers[serializer.Type()] = serializer
+}
+
+func (m *Manager) GetScraper(platform string) Scraper {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.scrapers[Platform(platform)]
+}
+
+func (m *Manager) GetMetadata(src string) MetadataService {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.metadata[Source(src)]
+}
+
+func (m *Manager) Scrapers() []Scraper {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return slices.Clone(m.scraperList)
+}
+
+func (m *Manager) MetadataServices() []MetadataService {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return slices.Clone(m.metadataList)
+}
+
+func (m *Manager) Jobs() []Job {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return slices.Clone(m.jobs)
+}
+
+func (m *Manager) Pingers() []Pinger {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return slices.Clone(m.pingers)
+}
+
+func (m *Manager) GetSerializer(typ string) DataSerializer {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.serializers[typ]
+}

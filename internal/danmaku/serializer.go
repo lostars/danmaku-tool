@@ -1,15 +1,19 @@
 package danmaku
 
 import (
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/utils"
+	"bufio"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"danmaku-tool/internal/config"
+	"danmaku-tool/internal/utils"
 )
 
 type DataXML struct {
@@ -38,33 +42,21 @@ type DataXMLPersist struct {
 }
 
 func (x *DataXMLPersist) Deserialize(file string) ([]*StandardDanmaku, error) {
-	data, err := os.ReadFile(file)
+	f, err := os.Open(file)
 	if err != nil {
 		return nil, err
 	}
+	defer utils.SafeClose(f)
+
 	var dataXML DataXML
-	if err = xml.Unmarshal(data, &dataXML); err != nil {
+	if err := xml.NewDecoder(bufio.NewReaderSize(f, 64*1024)).Decode(&dataXML); err != nil {
 		return nil, err
 	}
 
-	var result = make([]*StandardDanmaku, 0, len(dataXML.Danmaku))
+	result := make([]*StandardDanmaku, 0, len(dataXML.Danmaku))
 	for _, d := range dataXML.Danmaku {
-		attrs := strings.Split(d.Attributes, ",")
-		if len(attrs) < 4 {
-			continue
-		}
-		// 注意xml中offset存储的是秒
-		offsetInSeconds, pos, fontSize, color := float64(0), int64(0), int64(0), int64(0)
-		if offsetInSeconds, err = strconv.ParseFloat(attrs[0], 64); err != nil {
-			continue
-		}
-		if pos, err = strconv.ParseInt(attrs[1], 10, 64); err != nil {
-			continue
-		}
-		if fontSize, err = strconv.ParseInt(attrs[2], 10, 64); err != nil {
-			continue
-		}
-		if color, err = strconv.ParseInt(attrs[3], 10, 64); err != nil {
+		offsetInSeconds, pos, fontSize, color, ok := parseXMLAttrs(d.Attributes)
+		if !ok {
 			continue
 		}
 		result = append(result, &StandardDanmaku{
@@ -79,11 +71,35 @@ func (x *DataXMLPersist) Deserialize(file string) ([]*StandardDanmaku, error) {
 	return result, nil
 }
 
-func init() {
-	xmlPersist := DataXMLPersist{Indent: true}
-	adapter.serializers[xmlPersist.Type()] = &xmlPersist
-	assPersist := DataAssPersist{}
-	adapter.serializers[assPersist.Type()] = &assPersist
+func parseXMLAttrs(s string) (offset float64, pos, fontSize, color int64, ok bool) {
+	f0, rest, found := strings.Cut(s, ",")
+	if !found {
+		return 0, 0, 0, 0, false
+	}
+	f1, rest, found := strings.Cut(rest, ",")
+	if !found {
+		return 0, 0, 0, 0, false
+	}
+	f2, rest, found := strings.Cut(rest, ",")
+	if !found {
+		return 0, 0, 0, 0, false
+	}
+	f3, _, _ := strings.Cut(rest, ",")
+
+	var err error
+	if offset, err = strconv.ParseFloat(f0, 64); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	if pos, err = strconv.ParseInt(f1, 10, 64); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	if fontSize, err = strconv.ParseInt(f2, 10, 64); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	if color, err = strconv.ParseInt(f3, 10, 64); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	return offset, pos, fontSize, color, true
 }
 
 func (x *DataXMLPersist) Type() string {
@@ -91,30 +107,23 @@ func (x *DataXMLPersist) Type() string {
 }
 
 func (x *DataXMLPersist) Serialize(s *SerializerData) error {
-	fullPath := s.FullPath
-	filename := s.Filename
-	if e := s.CheckPersistPath(); e != nil {
-		return e
-	}
-
-	data := NormalConvert(s)
-
-	var xmlData []byte
-	var err error
-	if x.Indent {
-		xmlData, err = xml.MarshalIndent(data, "", "    ")
-	} else {
-		xmlData, err = xml.Marshal(data)
-	}
-	if err != nil {
+	if err := s.CheckPersistPath(); err != nil {
 		return err
 	}
 
-	// 注意：xml.Marshal 不会自动添加声明头，需要手动添加。
-	finalXml := []byte(xml.Header)
-	finalXml = append(finalXml, xmlData...)
-	writeFile := filepath.Join(fullPath, filename+".xml")
-	err = os.WriteFile(writeFile, finalXml, 0644)
+	data := NormalConvert(s)
+	writeFile := filepath.Join(s.FullPath, s.Filename+".xml")
+
+	err := writeFileAtomic(writeFile, func(bw *bufio.Writer) error {
+		if _, err := bw.WriteString(xml.Header); err != nil {
+			return err
+		}
+		enc := xml.NewEncoder(bw)
+		if x.Indent {
+			enc.Indent("", "    ")
+		}
+		return enc.Encode(data)
+	})
 	if err != nil {
 		return err
 	}
@@ -125,31 +134,39 @@ func (x *DataXMLPersist) Serialize(s *SerializerData) error {
 
 func NormalConvert(s *SerializerData) *DataXML {
 	source := s.Data
-	var data = make([]DataXMLDanmaku, 0, len(source))
+	data := make([]DataXMLDanmaku, 0, len(source))
+	platformTag := "[" + string(s.Platform) + "]"
+	var buf []byte
+	buf = make([]byte, 0, 64)
+
 	// <d p="2.603,1,25,16777215,[tencent]">看看 X2</d>
 	// 第几秒/弹幕类型/字体大小/颜色
 	for _, v := range source {
-		fontSize := "25"
+		buf = buf[:0]
+		buf = strconv.AppendFloat(buf, float64(v.OffsetMills)/1000, 'f', 2, 64)
+		buf = append(buf, ',')
+		buf = strconv.AppendInt(buf, int64(v.Mode), 10)
+		buf = append(buf, ',')
 		if v.FontSize > 0 {
-			fontSize = strconv.FormatInt(int64(v.FontSize), 10)
+			buf = strconv.AppendInt(buf, int64(v.FontSize), 10)
+		} else {
+			buf = append(buf, '2', '5')
 		}
-		var attr = []string{
-			strconv.FormatFloat(float64(v.OffsetMills)/1000, 'f', 2, 64),
-			strconv.FormatInt(int64(v.Mode), 10),
-			fontSize,
-			strconv.FormatInt(int64(v.Color), 10),
-			fmt.Sprintf("[%s]", s.Platform),
-		}
-		d := DataXMLDanmaku{
-			Attributes: strings.Join(attr, ","),
+		buf = append(buf, ',')
+		buf = strconv.AppendInt(buf, int64(v.Color), 10)
+		buf = append(buf, ',')
+		buf = append(buf, platformTag...)
+
+		data = append(data, DataXMLDanmaku{
+			Attributes: string(buf),
 			Content:    v.Content,
-		}
-		data = append(data, d)
+		})
 	}
 
-	result := &DataXML{
-		ChatServer:     s.SeasonId + "_" + s.EpisodeId,
-		ChatID:         s.SeasonId + "_" + s.EpisodeId,
+	chatID := s.SeasonID + "_" + s.EpisodeID
+	return &DataXML{
+		ChatServer:     chatID,
+		ChatID:         chatID,
 		Mission:        0,
 		MaxLimit:       2000,
 		Source:         "k-v",
@@ -157,21 +174,19 @@ func NormalConvert(s *SerializerData) *DataXML {
 		DataSize:       len(source),
 		Danmaku:        data,
 	}
-
-	return result
 }
 
 const serializerC = "serializer"
 
-func WriteFile(data *SerializerData) {
-	conf := config.GetPlatformConfig(string(data.Platform))
+func (m *Manager) WriteFile(data *SerializerData) {
+	conf := m.cfg.GetPlatformConfig(string(data.Platform))
 	if conf == nil {
 		return
 	}
 	// 合并弹幕
 	data.Data = MergeDanmaku(data.Data, conf.MergeDanmakuInMills, data.DurationInMills)
 	for _, s := range conf.Persists {
-		serializer := adapter.serializers[s]
+		serializer := m.GetSerializer(s)
 		if serializer == nil {
 			utils.ErrorLog(serializerC, "serializer not impl", "platform", data.Platform, "serializer", s)
 			continue
@@ -183,53 +198,83 @@ func WriteFile(data *SerializerData) {
 	}
 }
 
-func CheckFile(data *SerializerData) error {
-	conf := config.GetPlatformConfig(string(data.Platform))
+func (m *Manager) CheckFile(data *SerializerData) error {
+	conf := m.cfg.GetPlatformConfig(string(data.Platform))
 	if conf == nil {
 		return fmt.Errorf("[%s] config not exist", data.Platform)
 	}
 	for _, s := range conf.Persists {
-		if err := data.CheckExistFile(s); err != nil {
+		if err := data.CheckExistFile(conf, s); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (s SerializerData) CheckExistFile(ext string) error {
-	// check file status
-	full := filepath.Join(s.FullPath, fmt.Sprintf("%s.%s", s.Filename, ext))
+func (s SerializerData) CheckExistFile(conf *config.PlatformConfig, ext string) error {
+	full := filepath.Join(s.FullPath, s.Filename+"."+ext)
 	info, err := os.Stat(full)
-	if err != nil && os.IsNotExist(err) {
-		return nil
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
-	conf := config.GetPlatformConfig(string(s.Platform))
 	if conf == nil {
 		return fmt.Errorf("file [%s] exists", full)
 	}
 	if !conf.FileExpire(info.ModTime()) {
-		return fmt.Errorf("file [%s] exists and not exipre", full)
+		return fmt.Errorf("file [%s] exists and not expire", full)
 	}
 	return nil
 }
 
 func (s SerializerData) CheckPersistPath() error {
 	if s.FullPath == "" || s.Filename == "" {
-		return fmt.Errorf("empty save path or filename")
+		return errors.New("empty save path or filename")
 	}
 
-	// check path
-	_, fileStatError := os.Stat(s.FullPath)
-	if fileStatError != nil {
-		if os.IsNotExist(fileStatError) {
-			if mkdirError := os.MkdirAll(s.FullPath, os.ModePerm); mkdirError != nil {
-				return fmt.Errorf("create path %s error: %s", s.FullPath, mkdirError.Error())
+	if _, err := os.Stat(s.FullPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if mkdirErr := os.MkdirAll(s.FullPath, os.ModePerm); mkdirErr != nil {
+				return fmt.Errorf("create path %s error: %w", s.FullPath, mkdirErr)
 			}
 		} else {
-			return fmt.Errorf("create path %s error: %s", s.FullPath, fileStatError.Error())
+			return fmt.Errorf("create path %s error: %w", s.FullPath, err)
 		}
 	}
 	return nil
+}
+
+func writeFileAtomic(targetPath string, writeFn func(bw *bufio.Writer) error) (retErr error) {
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".danmaku-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		if retErr != nil {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	bw := bufio.NewWriterSize(tmp, 64*1024)
+	if err := writeFn(bw); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, targetPath)
 }
 
 type DataAssPersist struct{}
@@ -242,116 +287,168 @@ func (a *DataAssPersist) Type() string {
 	return ASSSerializer
 }
 
+const assStyleFmt = "Style: %s,%s,%d,&H66FFFFFF,&H66FFFFFF,&H66000000,&H66000000,0,0,0,0,100,100,0,0,1,1.2,0,5,0,0,0,0\n"
+
 func (a *DataAssPersist) Serialize(data *SerializerData) error {
-	savePath := data.FullPath
-	filename := data.Filename
-	if e := data.CheckPersistPath(); e != nil {
-		return e
+	if err := data.CheckPersistPath(); err != nil {
+		return err
 	}
-	if data.ResX == 0 || data.ResY == 0 {
-		data.ResX = 1920
-		data.ResY = 1080
-		utils.WarnLog(ASSSerializer, fmt.Sprintf("ass serializer fallback to default resolution, episodeId: %s", data.EpisodeId))
+	resX, resY := data.ResX, data.ResY
+	if resX == 0 || resY == 0 {
+		resX = 1920
+		resY = 1080
+		utils.WarnLog(ASSSerializer, "ass serializer fallback to default resolution", "episodeId", data.EpisodeID)
 	}
 
-	scriptInfoLines := []string{
-		"[Script Info]",
-		"; Generated by danmaku-tool",
-		"; https://github.com/lostars/danmaku-tool",
-		"Title: " + data.EpisodeId,
-		"ScriptType: v4.00+",
-		"PlayResX: " + strconv.FormatInt(int64(data.ResX), 10),
-		"PlayResY: " + strconv.FormatInt(int64(data.ResY), 10),
-		"Timer: 10.0000",
-		"WrapStyle: 2",
-		"ScaledBorderAndShadow: no",
-	}
-	scriptInfo := strings.Join(scriptInfoLines, "\n")
-
-	fontStyle := "Style: %s,%s,%d,&H66FFFFFF,&H66FFFFFF,&H66000000,&H66000000,0,0,0,0,100,100,0,0,1,1.2,0,5,0,0,0,0"
 	font := sysFont[runtime.GOOS]
 	if font == "" {
 		font = "黑体"
 	}
-	fontSize := data.ResY / 30
-	stylesLines := []string{
-		"[V4+ Styles]",
-		"Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-		fmt.Sprintf(fontStyle, "Small", font, fontSize),
-		fmt.Sprintf(fontStyle, "Medium", font, fontSize+15),
-		fmt.Sprintf(fontStyle, "Large", font, fontSize+30),
-		fmt.Sprintf(fontStyle, "Larger", font, fontSize+45),
-		fmt.Sprintf(fontStyle, "ExtraLarge", font, fontSize+60),
-	}
-	styles := strings.Join(stylesLines, "\n")
+	fontSize := resY / 30
+	writeFile := filepath.Join(data.FullPath, data.Filename+".ass")
 
-	var eventsLines = make([]string, 0, len(data.Data))
-	eventsLines = append(eventsLines, "[Events]", "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text")
-	for i, d := range data.Data {
-		eventsLines = append(eventsLines, a.buildDialogue(d, data.ResX, data.ResY, i))
-	}
-	events := strings.Join(eventsLines, "\n")
+	err := writeFileAtomic(writeFile, func(bw *bufio.Writer) error {
+		if _, err := fmt.Fprintf(bw,
+			"[Script Info]\n"+
+				"; Generated by danmaku-tool\n"+
+				"; https://github.com/lostars/danmaku-tool\n"+
+				"Title: %s\n"+
+				"ScriptType: v4.00+\n"+
+				"PlayResX: %d\n"+
+				"PlayResY: %d\n"+
+				"Timer: 10.0000\n"+
+				"WrapStyle: 2\n"+
+				"ScaledBorderAndShadow: no\n\n"+
+				"[V4+ Styles]\n"+
+				"Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"+
+				assStyleFmt+
+				assStyleFmt+
+				assStyleFmt+
+				assStyleFmt+
+				assStyleFmt+
+				"\n[Events]\n"+
+				"Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+			data.EpisodeID, resX, resY,
+			"Small", font, fontSize,
+			"Medium", font, fontSize+15,
+			"Large", font, fontSize+30,
+			"Larger", font, fontSize+45,
+			"ExtraLarge", font, fontSize+60,
+		); err != nil {
+			return err
+		}
 
-	writeFile := filepath.Join(savePath, filename+".ass")
-	file, e := os.Create(writeFile)
-	if e != nil {
-		return e
-	}
-	defer utils.SafeClose(file)
-	assStr := strings.Join([]string{scriptInfo, styles, events}, "\n\n")
-	if _, err := file.WriteString(assStr); err != nil {
+		lineBuf := make([]byte, 0, 160)
+		for i, d := range data.Data {
+			lineBuf = appendDialogue(lineBuf[:0], d, resX, resY, i)
+			if err := bw.WriteByte('\n'); err != nil {
+				return err
+			}
+			if _, err := bw.Write(lineBuf); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
 		return err
 	}
+
 	utils.InfoLog(ASSSerializer, "file save success", "file", writeFile)
 	return nil
 }
 
-func (a *DataAssPersist) buildDialogue(data *StandardDanmaku, x, y int, index int) string {
-	assDuration := int64(6000)
-	//Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-	//Dialogue: 0,0:00:00.00,0:00:06.00,Medium,,0,0,0,,{\move(2206,30,-286,30,0,6000)\c&HFFFFFF&}华夏男儿必须全力争胜！
-	dialogue := []string{"Dialogue: 0"}
-	// start end
-	dialogue = append(dialogue, toASSTime(float64(data.OffsetMills)/1000), toASSTime(float64(data.OffsetMills+assDuration)/1000))
-	dialogue = append(dialogue, "Medium", "", "0", "0", "0", "")
-	// effect:
-	// pos(960,30) move(2206,30,-286,30,0,6000)
-	var move string
-	lineHeight := 30
-	textWidth := len([]rune(data.Content)) * 30
+func appendDialogue(buf []byte, data *StandardDanmaku, x, y, index int) []byte {
+	const (
+		assDuration = int64(6000)
+		lineHeight  = 30
+	)
+	// Dialogue: 0,0:00:00.00,0:00:06.00,Medium,,0,0,0,,{\move(2206,30,-286,30,0,6000)\c&HFFFFFF&}华夏男儿必须全力争胜！
+	buf = append(buf, "Dialogue: 0,"...)
+	buf = appendASSTime(buf, data.OffsetMills)
+	buf = append(buf, ',')
+	buf = appendASSTime(buf, data.OffsetMills+assDuration)
+	buf = append(buf, ",Medium,,0,0,0,,{\\"...)
+
+	textWidth := utf8.RuneCountInString(data.Content) * 30
 	switch data.Mode {
 	case NormalMode:
-		// 根据弹幕index均匀分布滚动弹幕
-		track := index % (y / lineHeight)
+		tracks := max(y/lineHeight, 1)
+		track := index % tracks
 		x1 := x + textWidth
 		x2 := -textWidth
 		y1 := track*lineHeight + lineHeight/2
-		y2 := y1
-		move = fmt.Sprintf("move(%d,%d,%d,%d,0,%d)", x1, y1, x2, y2, assDuration)
+		buf = append(buf, "move("...)
+		buf = strconv.AppendInt(buf, int64(x1), 10)
+		buf = append(buf, ',')
+		buf = strconv.AppendInt(buf, int64(y1), 10)
+		buf = append(buf, ',')
+		buf = strconv.AppendInt(buf, int64(x2), 10)
+		buf = append(buf, ',')
+		buf = strconv.AppendInt(buf, int64(y1), 10)
+		buf = append(buf, ",0,"...)
+		buf = strconv.AppendInt(buf, assDuration, 10)
+		buf = append(buf, ')')
 	case BottomMode:
-		move = fmt.Sprintf("pos(%d, %d)", x/2, y-lineHeight/2)
+		buf = append(buf, "pos("...)
+		buf = strconv.AppendInt(buf, int64(x/2), 10)
+		buf = append(buf, ", "...)
+		buf = strconv.AppendInt(buf, int64(y-lineHeight/2), 10)
+		buf = append(buf, ')')
 	case TopMode:
-		move = fmt.Sprintf("pos(%d, %d)", x/2, lineHeight/2)
+		buf = append(buf, "pos("...)
+		buf = strconv.AppendInt(buf, int64(x/2), 10)
+		buf = append(buf, ", "...)
+		buf = strconv.AppendInt(buf, int64(lineHeight/2), 10)
+		buf = append(buf, ')')
 	}
 
-	color := ""
-	if data.Color > 0 {
-		color = fmt.Sprintf("%06X", data.Color)
-	} else {
-		color = fmt.Sprintf("%06X", WhiteColor)
+	color := data.Color
+	if color <= 0 {
+		color = WhiteColor
 	}
-	effect := "{\\%s\\c&H%s&}"
-	dialogue = append(dialogue, fmt.Sprintf(effect, move, color))
-
-	return strings.Join(dialogue, ",") + data.Content
+	buf = append(buf, `\c&H`...)
+	buf = appendHex6(buf, color)
+	buf = append(buf, "&}"...)
+	buf = append(buf, data.Content...)
+	return buf
 }
 
-func toASSTime(sec float64) string {
-	h := int(sec) / 3600
-	m := (int(sec) % 3600) / 60
-	s := int(sec) % 60
-	cs := int((sec - float64(int(sec))) * 100) // 百分之一秒
-	return fmt.Sprintf("%d:%02d:%02d.%02d", h, m, s, cs)
+func appendASSTime(buf []byte, offsetMills int64) []byte {
+	if offsetMills < 0 {
+		offsetMills = 0
+	}
+	totalSec := offsetMills / 1000
+	h := totalSec / 3600
+	m := (totalSec % 3600) / 60
+	s := totalSec % 60
+	cs := (offsetMills % 1000) / 10
+
+	buf = strconv.AppendInt(buf, h, 10)
+	buf = append(buf, ':')
+	buf = appendTwoDigits(buf, m)
+	buf = append(buf, ':')
+	buf = appendTwoDigits(buf, s)
+	buf = append(buf, '.')
+	buf = appendTwoDigits(buf, cs)
+	return buf
+}
+
+func appendTwoDigits(buf []byte, v int64) []byte {
+	return append(buf, byte('0'+v/10), byte('0'+v%10))
+}
+
+const hexUpper = "0123456789ABCDEF"
+
+func appendHex6(buf []byte, v int) []byte {
+	return append(buf,
+		hexUpper[(v>>20)&0xF],
+		hexUpper[(v>>16)&0xF],
+		hexUpper[(v>>12)&0xF],
+		hexUpper[(v>>8)&0xF],
+		hexUpper[(v>>4)&0xF],
+		hexUpper[v&0xF],
+	)
 }
 
 var sysFont = map[string]string{
