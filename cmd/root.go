@@ -1,12 +1,13 @@
 package cmd
 
 import (
-	"danmaku-tool/cmd/flags"
-	_ "danmaku-tool/internal/metadata"
-	_ "danmaku-tool/internal/platform"
 	"os"
 
 	"github.com/spf13/cobra"
+
+	"danmaku-tool/cmd/flags"
+	_ "danmaku-tool/internal/metadata"
+	_ "danmaku-tool/internal/platform"
 )
 
 func Execute() {

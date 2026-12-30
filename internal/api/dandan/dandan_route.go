@@ -1,21 +1,18 @@
 package dandan
 
 import (
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/service"
-	"danmaku-tool/internal/web"
-	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+
+	"danmaku-tool/internal/web"
 )
 
-func RegisterRoute(route *chi.Mux) {
-	timeout := config.GetDandan().Timeout
+func RegisterRoute(route *chi.Mux, h *Handler) {
+	timeout := h.cfg.DanDan.Timeout
 	if timeout <= 0 {
 		timeout = 60
 	}
@@ -26,51 +23,30 @@ func RegisterRoute(route *chi.Mux) {
 			AllowedHeaders: []string{"*"},
 		})
 		d.Use(dandanOptions.Handler)
-		d.Use(middleware.Timeout(time.Duration(1e9 * timeout)))
+		d.Use(middleware.Timeout(time.Duration(timeout) * time.Second))
 		d.Use(middleware.SetHeader("Content-Type", "application/json"))
 		d.Use(middleware.SetHeader("Cache-Control", "no-cache"))
 		d.Use(middleware.Compress(5, "application/json"))
-		d.Use(TokenValidatorMiddleware)
-		d.Use(CacheMiddleware)
-		d.Use(SourceModeConfigurer)
+		d.Use(h.TokenValidatorMiddleware)
+		d.Use(h.cache.Middleware)
+		d.Use(h.SourceModeConfigurer)
 	})
-	dandanRoute.Route("/api/v1/{token}/api/v2", apiRoute())
-	dandanRoute.Route("/api/v1/{token}", apiRoute())
+	dandanRoute.Route("/api/v1/{token}/api/v2", h.apiRoute())
+	dandanRoute.Route("/api/v1/{token}", h.apiRoute())
 }
 
-func apiRoute() func(r chi.Router) {
+func (h *Handler) apiRoute() func(r chi.Router) {
 	return func(r chi.Router) {
-		r.Get("/comment/{id}", CommentHandler)
-		r.Post("/match", MatchHandler)
-		r.Get("/search/anime", SearchAnime)
-		r.Get("/bangumi/{id}", AnimeInfo)
+		r.Get("/comment/{id}", h.CommentHandler)
+		r.Post("/match", h.MatchHandler)
+		r.Get("/search/anime", h.SearchAnime)
+		r.Get("/bangumi/{id}", h.AnimeInfo)
 	}
 }
 
-func init() {
-	danmaku.Register(&dandanMode{})
-}
-
-type dandanMode struct{}
-
-func (d dandanMode) Priority() int {
-	// 注意需要在 dandan mode 实现初始化后进行，前者优先级是10
-	return 100
-}
-
-func (d dandanMode) ServerInit() error {
-	source = service.GetDandanSourceMode()
-	if source == nil {
-		return fmt.Errorf("dandan source mode not available")
-	}
-	return nil
-}
-
-var source service.DandanSourceMode
-
-func SourceModeConfigurer(next http.Handler) http.Handler {
+func (h *Handler) SourceModeConfigurer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if source == nil {
+		if h.source == nil {
 			web.ResponseJSON(w, http.StatusNotFound, map[string]string{
 				"message": "no available source",
 			})
@@ -80,19 +56,16 @@ func SourceModeConfigurer(next http.Handler) http.Handler {
 	})
 }
 
-func TokenValidatorMiddleware(next http.Handler) http.Handler {
+func (h *Handler) TokenValidatorMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		disableAuth := config.GetConfig().DanDan.DisableAuth
-		if disableAuth {
+		if h.cfg.DanDan.DisableAuth {
 			next.ServeHTTP(w, r)
 			return
 		}
 		token := chi.URLParam(r, "token")
-		for _, t := range config.GetConfig().Server.Tokens {
-			if token == t {
-				next.ServeHTTP(w, r)
-				return
-			}
+		if h.cfg.ValidToken(token) {
+			next.ServeHTTP(w, r)
+			return
 		}
 		web.ResponseJSON(w, http.StatusUnauthorized, map[string]string{"message": "Unauthorized"})
 	})

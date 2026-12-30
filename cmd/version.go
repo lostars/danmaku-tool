@@ -1,10 +1,11 @@
 package cmd
 
 import (
-	"danmaku-tool/internal/config"
 	"fmt"
 
 	"github.com/spf13/cobra"
+
+	"danmaku-tool/internal/config"
 )
 
 func versionCmd() *cobra.Command {
@@ -13,7 +14,7 @@ func versionCmd() *cobra.Command {
 		Short: "show version info",
 	}
 
-	cmd.Run = func(cmd *cobra.Command, args []string) {
+	cmd.Run = func(_ *cobra.Command, _ []string) {
 		fmt.Println(config.Version)
 	}
 

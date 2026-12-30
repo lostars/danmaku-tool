@@ -1,117 +1,154 @@
 package service
 
 import (
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
+	"context"
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/longbridgeapp/opencc"
+
+	"danmaku-tool/internal/config"
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
-
-var sourceModes = make(map[string]DandanSourceMode)
-
-func RegisterSource(src DandanSourceMode) {
-	sourceModes[string(src.Mode())] = src
-}
-
-func GetDandanSourceMode() DandanSourceMode {
-	return sourceModes[config.GetDandan().Mode]
-}
 
 // DandanSourceMode dandan api 数据源接口
 type DandanSourceMode interface {
-	Match(param MatchParam) (*DanDanResult, error)
-	SearchAnime(title string) *DanDanAnimeResult
-	AnimeInfo(id string) (*DanDanAnimeInfoResult, error)
-	GetDanmaku(param CommentParam) (*CommentResult, error)
+	Match(ctx context.Context, param MatchParam) (*DanDanResult, error)
+	SearchAnime(ctx context.Context, title string) *DanDanAnimeResult
+	AnimeInfo(ctx context.Context, id string) (*DanDanAnimeInfoResult, error)
+	GetDanmaku(ctx context.Context, param CommentParam) (*CommentResult, error)
 	Mode() Mode
+	Close() error
 }
 
 type Mode string
 
 const (
-	realTime = "real_time"
-	file     = "file"
+	ModeRealTime Mode = "real_time"
+	ModeFile     Mode = "file"
 )
 
-const dandanService = "dandan_service"
+const (
+	dandanServiceC           = "dandan_service"
+	parallelConvertThreshold = 256
+)
 
-type openCCStruct struct{}
-
-func init() {
-	danmaku.Register(&openCCStruct{})
+// Converter provides thread-safe Traditional/Simplified Chinese conversion.
+type Converter struct {
+	t2s atomic.Pointer[opencc.OpenCC]
+	s2t atomic.Pointer[opencc.OpenCC]
 }
 
-func (o openCCStruct) ServerInit() error {
+func NewConverter() *Converter {
+	return &Converter{}
+}
+
+// Init loads OpenCC dictionaries atomically so concurrent callers never race.
+func (conv *Converter) Init() error {
+	t2s, err := opencc.New("t2s")
+	if err != nil {
+		return err
+	}
+	s2t, err := opencc.New("s2t")
+	if err != nil {
+		return err
+	}
+	conv.t2s.Store(t2s)
+	conv.s2t.Store(s2t)
 	return nil
 }
 
-func (o openCCStruct) Priority() int {
-	return 10
-}
-
-func (o openCCStruct) AsyncInit() (err error) {
-	t2s, err = opencc.New("t2s")
-	if err != nil {
+func (conv *Converter) ConvertComments(comments []Comment, mode int64) {
+	if conv == nil || len(comments) == 0 || mode == 0 {
 		return
 	}
-	s2t, err = opencc.New("s2t")
-	return
-}
-
-var (
-	t2s *opencc.OpenCC
-	s2t *opencc.OpenCC
-)
-
-func (c *CommentResult) Convert(convert int64) {
 	var cc *opencc.OpenCC
-	switch convert {
-	case 0:
-		return
+	switch mode {
 	case 1:
-		cc = t2s
+		cc = conv.t2s.Load()
 	case 2:
-		cc = s2t
+		cc = conv.s2t.Load()
 	}
 	if cc == nil {
 		return
 	}
 
 	start := time.Now()
-	cores := runtime.NumCPU()
-	wg := sync.WaitGroup{}
-	wg.Add(cores)
-	chunkSize := (len(c.Comments) + cores - 1) / cores
-	for i := 0; i < cores; i++ {
-		startIndex := i * chunkSize
-		endIndex := min(startIndex+chunkSize, len(c.Comments))
-		go func(startIndex, endIndex int) {
-			defer wg.Done()
-			for j := startIndex; j < endIndex; j++ {
-				if text, e := cc.Convert(c.Comments[j].M); e == nil {
-					c.Comments[j].M = text
-				} else {
-					utils.ErrorLog(dandanService, fmt.Sprintf("comment convert error: %s", e.Error()))
-				}
+	if len(comments) < parallelConvertThreshold {
+		for i := range comments {
+			if text, err := cc.Convert(comments[i].M); err == nil {
+				comments[i].M = text
+			} else {
+				utils.ErrorLog(dandanServiceC, "comment convert error", "error", err)
 			}
-		}(startIndex, endIndex)
+		}
+	} else {
+		workers := min(runtime.NumCPU(), len(comments))
+		chunkSize := (len(comments) + workers - 1) / workers
+		var wg sync.WaitGroup
+		for i := range workers {
+			startIndex := i * chunkSize
+			if startIndex >= len(comments) {
+				break
+			}
+			endIndex := min(startIndex+chunkSize, len(comments))
+			wg.Add(1)
+			go func(startIdx, endIdx int) {
+				defer wg.Done()
+				for j := startIdx; j < endIdx; j++ {
+					if text, err := cc.Convert(comments[j].M); err == nil {
+						comments[j].M = text
+					} else {
+						utils.ErrorLog(dandanServiceC, "comment convert error", "error", err)
+					}
+				}
+			}(startIndex, endIndex)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
-	utils.DebugLog(dandanService, "comment convert done",
-		"size", len(c.Comments),
+	utils.DebugLog(dandanServiceC, "comment convert done",
+		"size", len(comments),
 		"cost_ms", time.Since(start).Milliseconds())
+}
+
+func buildCommentResult(data []*danmaku.StandardDanmaku, conv *Converter, convertMode int64) *CommentResult {
+	now := time.Now().Unix()
+	comments := make([]Comment, len(data))
+	for i, d := range data {
+		comments[i] = Comment{
+			CID: now,
+			M:   d.Content,
+			P:   d.GenDandanAttribute(),
+		}
+	}
+	conv.ConvertComments(comments, convertMode)
+	return &CommentResult{
+		Count:    int64(len(comments)),
+		Comments: comments,
+	}
+}
+
+// NewDandanSource instantiates the configured DanDan API source mode.
+func NewDandanSource(cfg *config.DanmakuConfig, manager *danmaku.Manager, conv *Converter) (DandanSourceMode, error) {
+	switch Mode(cfg.DanDan.Mode) {
+	case ModeRealTime:
+		return NewRealTimeService(cfg, manager, conv)
+	case ModeFile:
+		return NewFileService(cfg, manager, conv)
+	default:
+		return nil, fmt.Errorf("dandan source mode not available: %s", cfg.DanDan.Mode)
+	}
 }
 
 type CommentParam struct {
 	From        int64 `form:"from"`
 	WithRelated bool  `form:"withRelated"`
 	Convert     int64 `form:"chConvert"`
-	Id          int64
+	ID          int64
 }
 
 type MatchParam struct {
@@ -146,12 +183,12 @@ type DanDanAnimeInfoResult struct {
 }
 
 type AnimeResult struct {
-	AnimeId      int64           `json:"animeId"`
-	BangumiId    string          `json:"bangumiId"`
+	AnimeID      int64           `json:"animeId"`
+	BangumiID    string          `json:"bangumiId"`
 	AnimeTitle   string          `json:"animeTitle"`
 	Type         string          `json:"type"`
 	TypeDesc     string          `json:"typeDescription"`
-	ImageUrl     string          `json:"imageUrl"`
+	ImageURL     string          `json:"imageUrl"`
 	StartDate    string          `json:"startDate"` // 2025-10-31T02:45:58.049Z
 	EpisodeCount int             `json:"episodeCount"`
 	Rating       int             `json:"rating"`
@@ -160,15 +197,15 @@ type AnimeResult struct {
 }
 
 type EpisodeResult struct {
-	SeasonId      string `json:"seasonId"`
-	EpisodeId     int64  `json:"episodeId"`
+	SeasonID      string `json:"seasonId"`
+	EpisodeID     int64  `json:"episodeId"`
 	EpisodeTitle  string `json:"episodeTitle"`
 	EpisodeNumber string `json:"episodeNumber"`
 }
 
 type Match struct {
-	EpisodeId    int64  `json:"episodeId"` // 关键信息在于这个id，用于后续获取弹幕
-	AnimeId      int    `json:"animeId"`
+	EpisodeID    int64  `json:"episodeId"` // 关键信息在于这个id，用于后续获取弹幕
+	AnimeID      int    `json:"animeId"`
 	AnimeTitle   string `json:"animeTitle"`
 	EpisodeTitle string `json:"episodeTitle"`    // 第1话 天界的咲稻姬
 	Type         string `json:"type"`            // tvseries
@@ -177,8 +214,8 @@ type Match struct {
 }
 
 type CommentResult struct {
-	Count    int64      `json:"count"`
-	Comments []*Comment `json:"comments"`
+	Count    int64     `json:"count"`
+	Comments []Comment `json:"comments"`
 }
 
 type Comment struct {

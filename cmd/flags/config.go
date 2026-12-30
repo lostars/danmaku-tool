@@ -1,6 +1,3 @@
 package flags
 
-var (
-	ConfigPath string
-	JsonLogger bool
-)
+var ConfigPath string

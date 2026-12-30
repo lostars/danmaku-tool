@@ -2,142 +2,243 @@ package dandan
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
-	"danmaku-tool/internal/web"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
+	"runtime/debug"
+	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/dgraph-io/ristretto/v2"
 	"golang.org/x/sync/singleflight"
+
+	"danmaku-tool/internal/config"
+	"danmaku-tool/internal/utils"
+	"danmaku-tool/internal/web"
 )
 
-var cache *DanmakuCache
+const (
+	dandanAPICacheC   = "dandan_api_cache"
+	defaultMaxWaiters = 10
+	defaultSFTimeout  = 60
+	cacheNumCounters  = 1e6     // ~100k items tracked, ~8MB idle overhead
+	cacheMaxCostBytes = 1 << 29 // 512MB
+	cacheBufferItems  = 64
+)
 
-func init() {
-	cache = &DanmakuCache{}
-	danmaku.RegisterFinalizer(cache)
-	danmaku.Register(cache)
+type cachedResponse struct {
+	status int
+	body   []byte
 }
 
 type DanmakuCache struct {
-	cache         *ristretto.Cache[string, []byte]
-	g             singleflight.Group
-	waitingCounts sync.Map
-	maxWaiters    int32
+	cfg        *config.DandanConfig
+	cache      *ristretto.Cache[string, []byte]
+	g          singleflight.Group
+	waiterMu   sync.Mutex
+	waiters    map[string]int32
+	maxWaiters int32
 }
 
-func (d *DanmakuCache) Priority() int {
-	return 10
-}
-
-func (d *DanmakuCache) ServerInit() error {
-	if config.GetDandan().CacheTimeout <= 0 {
-		utils.InfoLog(dandanApiCacheC, "ristretto cache disabled")
-		return nil
+func NewDanmakuCache(cfg *config.DandanConfig) (*DanmakuCache, error) {
+	dc := &DanmakuCache{
+		cfg:        cfg,
+		waiters:    make(map[string]int32),
+		maxWaiters: defaultMaxWaiters,
+	}
+	if cfg == nil || cfg.CacheTimeout <= 0 {
+		utils.InfoLog(dandanAPICacheC, "ristretto cache disabled")
+		return dc, nil
 	}
 	c, err := ristretto.NewCache(&ristretto.Config[string, []byte]{
-		NumCounters: 1e7,     // number of keys to track frequency of (10M).
-		MaxCost:     1 << 29, // maximum cost of cache 512M
-		BufferItems: 64,      // number of keys per Get buffer.
+		NumCounters: cacheNumCounters,
+		MaxCost:     cacheMaxCostBytes,
+		BufferItems: cacheBufferItems,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	cache.cache = c
-	cache.maxWaiters = 10
+	dc.cache = c
+	return dc, nil
+}
+
+func (d *DanmakuCache) Close() error {
+	if d != nil && d.cache != nil {
+		d.cache.Close()
+	}
 	return nil
 }
 
-func (d *DanmakuCache) Finalize() error {
-	if cache.cache != nil {
-		cache.cache.Close()
+func (d *DanmakuCache) acquireWaiter(key string) bool {
+	d.waiterMu.Lock()
+	defer d.waiterMu.Unlock()
+	if d.waiters[key] >= d.maxWaiters {
+		return false
 	}
-	return nil
+	d.waiters[key]++
+	return true
 }
 
-const dandanApiCacheC = "dandan_api_cache"
+func (d *DanmakuCache) releaseWaiter(key string) {
+	d.waiterMu.Lock()
+	defer d.waiterMu.Unlock()
+	if n := d.waiters[key]; n <= 1 {
+		delete(d.waiters, key)
+	} else {
+		d.waiters[key] = n - 1
+	}
+}
 
-func CacheMiddleware(next http.Handler) http.Handler {
+func (d *DanmakuCache) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if cache.cache == nil {
-			rr := &responseRecorder{StatusRecorder: &web.StatusRecorder{ResponseWriter: w}}
-			next.ServeHTTP(rr, r)
+		if d == nil || d.cache == nil {
+			next.ServeHTTP(w, r)
 			return
 		}
 
-		var key = cacheKey(r)
-		if cachedData, found := cache.cache.Get(key); found {
-			w.Header().Set("Cache-Control", fmt.Sprintf("max-age=%d", config.GetDandan().CacheTimeout))
+		key, bodyBytes := cacheKeyAndBody(r)
+		if cachedData, found := d.cache.Get(key); found {
+			w.Header().Set("Cache-Control", "max-age="+strconv.Itoa(d.cfg.CacheTimeout))
 			if _, err := w.Write(cachedData); err != nil {
-				utils.ErrorLog(dandanApiCacheC, fmt.Sprintf("write cache error: %s", err.Error()))
+				utils.ErrorLog(dandanAPICacheC, "write cache error", "error", err)
 			}
-			utils.DebugLog(dandanApiCacheC, "cache loaded", "cacheKey", key)
+			utils.DebugLog(dandanAPICacheC, "cache loaded", "cacheKey", key)
 			return
 		}
 
 		// 检查最大实际并发
-		actual, _ := cache.waitingCounts.LoadOrStore(key, new(int32))
-		counter := actual.(*int32)
-		currentWaiting := atomic.AddInt32(counter, 1)
-		defer atomic.AddInt32(counter, -1)
-		if currentWaiting > cache.maxWaiters {
-			utils.WarnLog(dandanApiCacheC, "max waiting exceeds limit", "path", r.URL.Path, "cacheKey", key)
+		if !d.acquireWaiter(key) {
+			utils.WarnLog(dandanAPICacheC, "max waiting exceeds limit", "path", r.URL.Path, "cacheKey", key)
 			web.ResponseJSON(w, http.StatusTooManyRequests, map[string]string{"message": "too many requests"})
 			return
 		}
+		defer d.releaseWaiter(key)
 
-		// 使用 singleflight 阻塞相同并发查询，只允许一个请求进行实际查询，其他则阻塞等待那一个实际请求返回并共享结果
-		_, _, shared := cache.g.Do(key, func() (any, error) {
-			rr := &responseRecorder{StatusRecorder: &web.StatusRecorder{ResponseWriter: w}}
-			next.ServeHTTP(rr, r)
-			if rr.Status == http.StatusOK {
-				cacheData := rr.body.Bytes()
-				cacheDuration := time.Duration(config.GetDandan().CacheTimeout * 1e9)
-				if success := cache.cache.SetWithTTL(key, cacheData, int64(len(cacheData)), cacheDuration); !success {
-					utils.ErrorLog(dandanApiCacheC, "cache set failed", "path", r.URL.Path, "cacheKey", key)
+		// 使用 singleflight 合并相同并发查询，所有等待方共享最终状态码和响应体
+		sfBaseCtx := context.WithoutCancel(r.Context())
+		ch := d.g.DoChan(key, func() (val any, err error) {
+			defer func() {
+				if recVal := recover(); recVal != nil {
+					utils.ErrorLog(dandanAPICacheC, "panic recovered in singleflight",
+						"path", r.URL.Path,
+						"cacheKey", key,
+						"panic", recVal,
+						"stack", string(debug.Stack()),
+					)
+					val = &cachedResponse{
+						status: http.StatusInternalServerError,
+						body:   []byte(`{"status":500,"message":"internal server error"}`),
+					}
+					err = nil
+				}
+			}()
+
+			timeoutSec := d.cfg.Timeout
+			if timeoutSec <= 0 {
+				timeoutSec = defaultSFTimeout
+			}
+			sfCtx, cancel := context.WithTimeout(sfBaseCtx, time.Duration(timeoutSec)*time.Second)
+			defer cancel()
+
+			sfReq := r.Clone(sfCtx)
+			if len(bodyBytes) > 0 {
+				sfReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			}
+
+			rec := &bufferedResponseWriter{
+				header: make(http.Header),
+				status: http.StatusOK,
+			}
+			next.ServeHTTP(rec, sfReq)
+
+			respBody := bytes.Clone(rec.body.Bytes())
+			if rec.status == http.StatusOK {
+				cacheDuration := time.Duration(d.cfg.CacheTimeout) * time.Second
+				if success := d.cache.SetWithTTL(key, respBody, int64(len(respBody)), cacheDuration); !success {
+					utils.ErrorLog(dandanAPICacheC, "cache set failed", "path", r.URL.Path, "cacheKey", key)
 				}
 			}
-			return nil, nil
+			return &cachedResponse{
+				status: rec.status,
+				body:   respBody,
+			}, nil
 		})
-		if shared {
-			utils.DebugLog(dandanApiCacheC, "cache key shared", "path", r.URL.Path, "cacheKey", key)
+
+		select {
+		case <-r.Context().Done():
+			return
+		case res := <-ch:
+			if res.Shared {
+				utils.DebugLog(dandanAPICacheC, "cache key shared", "path", r.URL.Path, "cacheKey", key)
+			}
+			resp, ok := res.Val.(*cachedResponse)
+			if !ok || resp == nil {
+				return
+			}
+			w.WriteHeader(resp.status)
+			if _, err := w.Write(resp.body); err != nil {
+				utils.ErrorLog(dandanAPICacheC, "write response error", "error", err)
+			}
 		}
 	})
 }
 
-func cacheKey(r *http.Request) string {
-	bodyBytes, _ := io.ReadAll(r.Body)
-	// save body for next handler
-	r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-
-	var body map[string]interface{}
-	_ = json.Unmarshal(bodyBytes, &body)
-	data := map[string]interface{}{
-		"path":  r.URL.Path,
-		"query": r.URL.Query(),
-		"body":  body,
+func cacheKeyAndBody(r *http.Request) (string, []byte) {
+	var bodyBytes []byte
+	if cached, ok := web.RequestBodyFromContext(r.Context()); ok {
+		bodyBytes = cached
+	} else if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Body != nil {
+		bodyBytes, _ = io.ReadAll(io.LimitReader(r.Body, web.MaxRequestBodyBytes))
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	}
-	b, _ := json.Marshal(data)
-	return fmt.Sprintf("%x", md5.Sum(b))
+
+	h := md5.New()
+	_, _ = h.Write([]byte(r.Method))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(r.URL.Path))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(r.URL.Query().Encode()))
+	if len(bodyBytes) > 0 {
+		_, _ = h.Write([]byte{0})
+		var parsed any
+		if json.Unmarshal(bodyBytes, &parsed) == nil {
+			if canonical, err := json.Marshal(parsed); err == nil {
+				_, _ = h.Write(canonical)
+			} else {
+				_, _ = h.Write(bodyBytes)
+			}
+		} else {
+			_, _ = h.Write(bodyBytes)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), bodyBytes
 }
 
-type responseRecorder struct {
-	*web.StatusRecorder
-	body *bytes.Buffer
+type bufferedResponseWriter struct {
+	header      http.Header
+	body        bytes.Buffer
+	status      int
+	wroteHeader bool
 }
 
-func (r *responseRecorder) Write(b []byte) (int, error) {
-	if r.body == nil {
-		r.body = new(bytes.Buffer)
+func (b *bufferedResponseWriter) Header() http.Header {
+	return b.header
+}
+
+func (b *bufferedResponseWriter) WriteHeader(status int) {
+	if !b.wroteHeader {
+		b.wroteHeader = true
+		b.status = status
 	}
-	r.body.Write(b)
-	return r.StatusRecorder.Write(b)
+}
+
+func (b *bufferedResponseWriter) Write(p []byte) (int, error) {
+	if !b.wroteHeader {
+		b.WriteHeader(http.StatusOK)
+	}
+	return b.body.Write(p)
 }

@@ -1,63 +1,89 @@
 package cmd
 
 import (
-	"danmaku-tool/cmd/flags"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
+	"context"
+	"errors"
 	"fmt"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"danmaku-tool/cmd/flags"
+	"danmaku-tool/internal/app"
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
+
+const scrapeCmdC = "scrape_cmd"
 
 func scraperCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "scrape <id>",
 		Short: "scrape danmaku from id",
+		Args:  cobra.ExactArgs(1),
 	}
 
-	platform := flags.FProperty[string]{Flag: "platform", Register: &flags.PlatformCompletion{}, Options: danmaku.Platforms()}
-	cmd.Flags().StringVar(&platform.Value, platform.Flag, "", `danmaku platform: 
-`+strings.Join(platform.Options, "\n"))
+	platform := flags.FProperty[string]{
+		Flag:     "platform",
+		Register: &flags.PlatformCompletion{},
+		Options:  danmaku.Platforms(),
+	}
+	cmd.Flags().StringVar(&platform.Value, platform.Flag, "", "danmaku platform: \n"+strings.Join(platform.Options, "\n"))
+	platform.RegisterCompletion(cmd)
+
 	var parse bool
 	cmd.Flags().BoolVar(&parse, "parse", false, "parse media id string to number")
 
-	cmd.Run = func(cmd *cobra.Command, args []string) {
-		Init()
+	cmd.RunE = func(_ *cobra.Command, args []string) error {
+		sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+
+		application, err := app.NewCLI(sigCtx, flags.ConfigPath)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if closeErr := application.Close(); closeErr != nil {
+				utils.ErrorLog(scrapeCmdC, closeErr.Error())
+			}
+		}()
+
 		id := args[0]
 		if id == "" {
 			utils.ErrorLog(scrapeCmdC, "id is empty")
-			return
+			return errors.New("id is empty")
 		}
 
-		scraper := danmaku.GetScraper(platform.Value)
+		scraper := application.Manager.GetScraper(platform.Value)
 		if scraper == nil {
 			if !danmaku.ValidPlatform(platform.Value) {
-				utils.ErrorLog(scrapeCmdC, fmt.Sprintf("unsupported platform: %s", platform.Value))
+				utils.ErrorLog(scrapeCmdC, "unsupported platform", "platform", platform.Value)
 			}
-			return
+			return nil
 		}
 		if parse {
-			if parser, ok := scraper.(danmaku.MediaIdParser); ok {
+			if parser, ok := scraper.(danmaku.MediaIDParser); ok {
 				fmt.Printf("%s -> %d\n", id, parser.ParseNumber(id))
 			} else {
-				utils.ErrorLog(scrapeCmdC, fmt.Sprintf("[%s] not support", scraper.Platform()))
+				utils.ErrorLog(scrapeCmdC, "platform not support parse", "platform", scraper.Platform())
 			}
-		} else {
-			start := time.Now()
-			if err := scraper.Scrape(id); err != nil {
-				utils.ErrorLog(scrapeCmdC, err.Error())
-				return
-			}
-			utils.InfoLog(scrapeCmdC, "scrape cmd done", "cost_ms", time.Since(start).Milliseconds())
+			return nil
 		}
+
+		start := time.Now()
+		if err := scraper.Scrape(sigCtx, id); err != nil {
+			utils.ErrorLog(scrapeCmdC, err.Error())
+			return err
+		}
+		utils.InfoLog(scrapeCmdC, "scrape cmd done", "cost_ms", time.Since(start).Milliseconds())
+		return nil
 	}
 
 	return cmd
 }
-
-const scrapeCmdC = "scrape_cmd"
 
 func init() {
 	rootCmd.AddCommand(scraperCmd())

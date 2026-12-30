@@ -1,10 +1,11 @@
 package flags
 
 import (
-	"danmaku-tool/internal/danmaku"
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"danmaku-tool/internal/danmaku"
 )
 
 type FProperty[T any] struct {
@@ -20,13 +21,13 @@ type FPropertyRegister interface {
 
 func (f *FProperty[T]) RegisterCompletion(cmd *cobra.Command) {
 	if len(f.Options) > 0 {
-		_ = cmd.RegisterFlagCompletionFunc(f.Flag, func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		_ = cmd.RegisterFlagCompletionFunc(f.Flag, func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
 			return f.Options, cobra.ShellCompDirectiveNoFileComp
 		})
 		return
 	}
 	if f.Register != nil && f.Flag != "" {
-		_ = cmd.RegisterFlagCompletionFunc(f.Flag, func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		_ = cmd.RegisterFlagCompletionFunc(f.Flag, func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			return f.Register.complete(toComplete), cobra.ShellCompDirectiveNoFileComp
 		})
 		return

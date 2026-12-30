@@ -2,19 +2,20 @@ package service
 
 import (
 	"compress/gzip"
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
-	"danmaku-tool/internal/web"
+	"context"
 	"encoding/gob"
 	"errors"
 	"fmt"
 	"os"
-	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
+
+	"danmaku-tool/internal/config"
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
+	"danmaku-tool/internal/web"
 )
 
 /*
@@ -28,45 +29,111 @@ import (
 */
 
 const (
-	localCacheFile = "data.gob.gz"
+	localCacheFile   = "data.gob.gz"
+	realTimeServiceC = "real_time_service"
+	keySeparator     = "\x00"
 )
 
-func (c *realTimeData) Finalize() error {
+// idStoreSnapshot defines the exact gob wire schema for data.gob.gz backward compatibility.
+type idStoreSnapshot struct {
+	ForwardMap  map[string]int64
+	ReverseMap  map[int64]string
+	IdAllocator int64 //nolint:staticcheck // ST1003: field name must remain IdAllocator for gob backward compatibility with existing data.gob.gz
+}
+
+type RealTimeService struct {
+	cfg       *config.DanmakuConfig
+	manager   *danmaku.Manager
+	converter *Converter
+	dataPath  string
+
+	lock        sync.RWMutex
+	forwardMap  map[string]int64
+	reverseMap  map[int64]string
+	idAllocator int64
+}
+
+func NewRealTimeService(cfg *config.DanmakuConfig, manager *danmaku.Manager, conv *Converter) (*RealTimeService, error) {
+	dataPath := localCacheFile
+	if cfg != nil && cfg.ConfPath != "" {
+		dataPath = filepath.Join(filepath.Dir(cfg.ConfPath), localCacheFile)
+	}
+	s := &RealTimeService{
+		cfg:         cfg,
+		manager:     manager,
+		converter:   conv,
+		dataPath:    dataPath,
+		forwardMap:  make(map[string]int64, 1000),
+		reverseMap:  make(map[int64]string, 1000),
+		idAllocator: 1,
+	}
+	if err := s.Load(); err != nil {
+		return nil, err
+	}
+	utils.InfoLog(realTimeServiceC, "mode enabled", "mode", s.Mode())
+	return s, nil
+}
+
+// Close atomically persists the ID mapping cache to disk.
+func (c *RealTimeService) Close() error {
+	return c.Save()
+}
+
+// Save atomically encodes and gzips the ID mapping snapshot to dataPath.
+func (c *RealTimeService) Save() (retErr error) {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
 
-	p := path.Join(strings.ReplaceAll(config.ConfPath, path.Base(config.ConfPath), ""), localCacheFile)
-	file, err := os.Create(p)
+	dir := filepath.Dir(c.dataPath)
+	tmp, err := os.CreateTemp(dir, ".data.gob.gz.*.tmp")
 	if err != nil {
-		return fmt.Errorf("failed to create data file: %w", err)
+		return fmt.Errorf("failed to create temp data file: %w", err)
 	}
-	defer utils.SafeClose(file)
+	tmpName := tmp.Name()
+	defer func() {
+		if retErr != nil {
+			_ = os.Remove(tmpName)
+		}
+	}()
 
-	gz := gzip.NewWriter(file)
-	defer utils.SafeClose(gz)
-
-	if e := gob.NewEncoder(gz).Encode(c); e != nil {
-		return fmt.Errorf("failed to encode data: %w", e)
+	gz := gzip.NewWriter(tmp)
+	snapshot := idStoreSnapshot{
+		ForwardMap:  c.forwardMap,
+		ReverseMap:  c.reverseMap,
+		IdAllocator: c.idAllocator,
+	}
+	if err := gob.NewEncoder(gz).Encode(&snapshot); err != nil {
+		_ = gz.Close()
+		_ = tmp.Close()
+		return fmt.Errorf("failed to encode data: %w", err)
+	}
+	if err := gz.Close(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("failed to finalize gzip data: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("failed to close temp data file: %w", err)
+	}
+	if err := os.Rename(tmpName, c.dataPath); err != nil {
+		return fmt.Errorf("failed to replace data file: %w", err)
 	}
 
 	utils.InfoLog(realTimeServiceC, "save mapping cache to file success")
-
 	return nil
 }
 
-func (c *realTimeData) Load() error {
+func (c *RealTimeService) Load() error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	p := path.Join(strings.ReplaceAll(config.ConfPath, path.Base(config.ConfPath), ""), localCacheFile)
-	file, err := os.Open(p)
+	file, err := os.Open(c.dataPath)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		c.ForwardMap = make(map[string]int64, 1000)
-		c.ReverseMap = make(map[int64]string, 1000)
-		c.IdAllocator = int64(1)
+		c.forwardMap = make(map[string]int64, 1000)
+		c.reverseMap = make(map[int64]string, 1000)
+		c.idAllocator = 1
 		return nil
 	}
 	defer utils.SafeClose(file)
@@ -77,89 +144,87 @@ func (c *realTimeData) Load() error {
 	}
 	defer utils.SafeClose(gz)
 
-	if e := gob.NewDecoder(gz).Decode(c); e != nil {
-		return fmt.Errorf("failed to decode data: %w", e)
+	var snapshot idStoreSnapshot
+	if err := gob.NewDecoder(gz).Decode(&snapshot); err != nil {
+		return fmt.Errorf("failed to decode data: %w", err)
 	}
-	fileInfo, _ := file.Stat()
-	utils.InfoLog(realTimeServiceC, fmt.Sprintf("media next id: %d, cache file size: %d byte", c.IdAllocator, fileInfo.Size()))
+	if snapshot.ForwardMap == nil {
+		snapshot.ForwardMap = make(map[string]int64, 1000)
+	}
+	if snapshot.ReverseMap == nil {
+		snapshot.ReverseMap = make(map[int64]string, 1000)
+	}
+	if snapshot.IdAllocator < 1 {
+		snapshot.IdAllocator = 1
+	}
+
+	c.forwardMap = snapshot.ForwardMap
+	c.reverseMap = snapshot.ReverseMap
+	c.idAllocator = snapshot.IdAllocator
+
+	var size int64
+	if fileInfo, err := file.Stat(); err == nil {
+		size = fileInfo.Size()
+	}
+	utils.InfoLog(realTimeServiceC, "mapping cache loaded", "next_id", c.idAllocator, "file_size_bytes", size)
 	return nil
 }
 
-const realTimeServiceC = "real_time_service"
-
-func (c *realTimeData) ServerInit() error {
-	mode := config.GetDandan().Mode
-	if mode != realTime {
-		return nil
-	}
-	if err := c.Load(); err != nil {
-		return err
-	}
-	utils.InfoLog(realTimeServiceC, fmt.Sprintf("[%s] mode enabled", c.Mode()))
-	RegisterSource(c)
-	danmaku.RegisterFinalizer(c)
-	return nil
-}
-
-func init() {
-	danmaku.Register(&realTimeData{
-		ForwardMap: make(map[string]int64),
-		ReverseMap: make(map[int64]string),
-	})
-}
-
-func (c *realTimeData) Match(param MatchParam) (*DanDanResult, error) {
+func (c *RealTimeService) Match(ctx context.Context, param MatchParam) (*DanDanResult, error) {
 	matches := danmaku.SeriesRegex.FindStringSubmatch(param.FileName)
-	epId := int64(-1)
+	epID := int64(-1)
 	searchMovies := true
 	// 兼容搜索标题为 "xxxx S01E01" 格式
 	// 如果无法匹配则默认匹配电影
 	searchParam := danmaku.MatchParam{
 		DurationSeconds: param.DurationSeconds,
-		SeasonId:        -1,
+		SeasonID:        -1,
 		// match接口用等于判断，防止匹配出错误弹幕
 		Mode:  danmaku.Equals,
 		Title: param.FileName,
 	}
 	if len(matches) > 3 {
-		ssId, _ := strconv.ParseInt(matches[2], 10, 64)
-		epId, _ = strconv.ParseInt(matches[3], 10, 64)
+		ssID, _ := strconv.ParseInt(matches[2], 10, 64)
+		epID, _ = strconv.ParseInt(matches[3], 10, 64)
 		searchParam.Title = matches[1]
-		searchParam.SeasonId = int(ssId)
-		searchParam.EpisodeId = int(epId)
+		searchParam.SeasonID = int(ssID)
+		searchParam.EpisodeID = int(epID)
 		searchMovies = false
 	}
 
-	var result = &DanDanResult{
-		Matches:          make([]Match, 0, 10),
-		DanDanResultInfo: DanDanResultInfo{Success: true},
+	result := &DanDanResult{
+		Matches: make([]Match, 0, 10),
+		Success: true,
 	}
 
-	media := danmaku.MatchMedia(searchParam)
+	media := c.manager.MatchMedia(ctx, searchParam)
+	epStr := strconv.FormatInt(epID, 10)
 	// 客户端只会使用第一个结果 但依旧匹配所有搜索结果用于接口调试
 	for _, m := range media {
 		m.DandanType()
 		match := Match{
 			AnimeTitle: fmt.Sprintf("%s [%s]", m.Title, string(m.Platform)),
-			AnimeId:    int(c.getGlobalID(string(m.Platform), m.Id, "")),
+			AnimeID:    int(c.getGlobalID(string(m.Platform), m.ID, "")),
 			Type:       string(m.Type),
 			TypeDesc:   m.TypeDesc,
 		}
 		if searchMovies {
+			if len(m.Episodes) == 0 {
+				continue
+			}
 			result.IsMatched = true
-			match.EpisodeId = c.getGlobalID(string(m.Platform), m.Id, m.Episodes[0].Id)
+			match.EpisodeID = c.getGlobalID(string(m.Platform), m.ID, m.Episodes[0].ID)
 			match.EpisodeTitle = m.Episodes[0].Title
 			result.Matches = append(result.Matches, match)
 			utils.InfoLog(realTimeServiceC, "movie matched", "platform", m.Platform, "title", param.FileName)
 		} else {
 			for _, ep := range m.Episodes {
-				epStr := strconv.FormatInt(epId, 10)
-				if ep.EpisodeId != epStr {
+				if ep.EpisodeID != epStr {
 					continue
 				}
-				utils.InfoLog(realTimeServiceC, "ep matched", "platform", m.Platform, "title", param.FileName, "ep", ep.EpisodeId)
+				utils.InfoLog(realTimeServiceC, "ep matched", "platform", m.Platform, "title", param.FileName, "ep", ep.EpisodeID)
 				result.IsMatched = true
-				match.EpisodeId = c.getGlobalID(string(m.Platform), m.Id, ep.Id)
+				match.EpisodeID = c.getGlobalID(string(m.Platform), m.ID, ep.ID)
 				match.EpisodeTitle = ep.Title
 				result.Matches = append(result.Matches, match)
 			}
@@ -169,73 +234,44 @@ func (c *realTimeData) Match(param MatchParam) (*DanDanResult, error) {
 	return result, nil
 }
 
-func (c *realTimeData) GetDanmaku(param CommentParam) (*CommentResult, error) {
-	platform, _, epId, found := c.decodeGlobalID(param.Id)
-	utils.DebugLog(realTimeServiceC, "decode id result", "found", found, "platform", platform, "epId", epId)
-	if !found || epId == "" {
+func (c *RealTimeService) GetDanmaku(ctx context.Context, param CommentParam) (*CommentResult, error) {
+	platform, _, epID, found := c.decodeGlobalID(param.ID)
+	utils.DebugLog(realTimeServiceC, "decode id result", "found", found, "platform", platform, "epId", epID)
+	if !found || epID == "" {
 		return &CommentResult{}, nil
 	}
-	var scraper = danmaku.GetScraper(platform)
+	scraper := c.manager.GetScraper(platform)
 	if scraper == nil {
 		return nil, fmt.Errorf("unknown platform %s", platform)
 	}
-	data, err := scraper.GetDanmaku(epId)
+	data, err := scraper.GetDanmaku(ctx, epID)
 	if err != nil {
 		utils.ErrorLog(realTimeServiceC, err.Error())
 		return nil, err
 	}
 
 	// merge danmaku
-	platformConfig := config.GetPlatformConfig(string(scraper.Platform()))
-	if platformConfig != nil {
+	if platformConfig := c.cfg.GetPlatformConfig(string(scraper.Platform())); platformConfig != nil {
 		data = danmaku.MergeDanmaku(data, platformConfig.MergeDanmakuInMills, 0)
 	}
 
-	comment := &CommentResult{
-		Count:    int64(len(data)),
-		Comments: make([]*Comment, 0, len(data)),
-	}
-
-	for _, d := range data {
-		comment.Comments = append(comment.Comments, &Comment{
-			CID: time.Now().Unix(),
-			M:   d.Content,
-			P:   d.GenDandanAttribute(),
-		})
-	}
-	comment.Convert(param.Convert)
-	return comment, nil
+	return buildCommentResult(data, c.converter, param.Convert), nil
 }
 
-func (c *realTimeData) Mode() Mode {
-	return realTime
+func (c *RealTimeService) Mode() Mode {
+	return ModeRealTime
 }
-
-type realTimeData struct {
-	// 持久化的字段需要export
-	ForwardMap  map[string]int64
-	ReverseMap  map[int64]string
-	IdAllocator int64
-	lock        sync.RWMutex
-}
-
-func (c *realTimeData) Priority() int {
-	return 10
-}
-
-const keySeparator = "\x00"
 
 func combineKey(platform, ssID, epID string) string {
-	// ASCII 0
 	return platform + keySeparator + ssID + keySeparator + epID
 }
 
-func (c *realTimeData) getGlobalID(platform, ssID, epID string) int64 {
+func (c *RealTimeService) getGlobalID(platform, ssID, epID string) int64 {
 	key := combineKey(platform, ssID, epID)
 
 	// 使用读锁快速检查是否已存在
 	c.lock.RLock()
-	if id, ok := c.ForwardMap[key]; ok {
+	if id, ok := c.forwardMap[key]; ok {
 		c.lock.RUnlock()
 		return id
 	}
@@ -244,117 +280,114 @@ func (c *realTimeData) getGlobalID(platform, ssID, epID string) int64 {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
-	if id, ok := c.ForwardMap[key]; ok {
+	if id, ok := c.forwardMap[key]; ok {
 		return id
 	}
 
-	newID := c.IdAllocator
-	c.IdAllocator++
+	newID := c.idAllocator
+	c.idAllocator++
 
-	c.ForwardMap[key] = newID
-	c.ReverseMap[newID] = key
-
-	if newID >= c.IdAllocator {
-		c.IdAllocator = newID + 1
-	}
+	c.forwardMap[key] = newID
+	c.reverseMap[newID] = key
 
 	return newID
 }
 
-func (c *realTimeData) decodeGlobalID(globalID int64) (platform string, ssId, epId string, found bool) {
+func (c *RealTimeService) decodeGlobalID(globalID int64) (platform, ssID, epID string, found bool) {
 	c.lock.RLock()
-	defer c.lock.RUnlock()
-
-	key, found := c.ReverseMap[globalID]
-	if !found {
+	key, ok := c.reverseMap[globalID]
+	c.lock.RUnlock()
+	if !ok {
 		return "", "", "", false
 	}
-	parts := strings.Split(key, keySeparator)
-	if len(parts) == 3 {
-		return parts[0], parts[1], parts[2], true
+	p0, rest, ok := strings.Cut(key, keySeparator)
+	if !ok {
+		return "", "", "", false
 	}
-	return "", "", "", false
+	p1, p2, ok := strings.Cut(rest, keySeparator)
+	if !ok || strings.Contains(p2, keySeparator) {
+		return "", "", "", false
+	}
+	return p0, p1, p2, true
 }
 
-func (c *realTimeData) SearchAnime(title string) *DanDanAnimeResult {
+func (c *RealTimeService) SearchAnime(ctx context.Context, title string) *DanDanAnimeResult {
 	param := danmaku.MatchParam{
 		Title:    title,
 		Mode:     danmaku.Search,
-		SeasonId: -1,
+		SeasonID: -1,
 	}
 
-	media := danmaku.MatchMedia(param)
+	media := c.manager.MatchMedia(ctx, param)
 	anime := make([]AnimeResult, 0, len(media))
 	for _, m := range media {
 		m.DandanType()
-		id := c.getGlobalID(string(m.Platform), m.Id, "")
+		id := c.getGlobalID(string(m.Platform), m.ID, "")
 		anime = append(anime, AnimeResult{
-			AnimeId:      id,
-			BangumiId:    strconv.FormatInt(id, 10),
+			AnimeID:      id,
+			BangumiID:    strconv.FormatInt(id, 10),
 			AnimeTitle:   fmt.Sprintf("%s [%s]", m.Title, m.Platform),
 			Type:         string(m.Type),
 			TypeDesc:     m.TypeDesc,
-			ImageUrl:     m.Cover,
+			ImageURL:     m.Cover,
 			EpisodeCount: m.EpisodeCount,
 			// 该字段必须返回，否则 Yamby 闪退
 			StartDate: m.FormatPubTime(true),
 		})
 	}
 
-	result := &DanDanAnimeResult{
-		DanDanResultInfo: DanDanResultInfo{Success: true},
-		Anime:            anime,
+	return &DanDanAnimeResult{
+		Success: true,
+		Anime:   anime,
 	}
-
-	return result
 }
 
-func (c *realTimeData) AnimeInfo(id string) (*DanDanAnimeInfoResult, error) {
-	globalId, err := strconv.ParseInt(id, 10, 64)
+func (c *RealTimeService) AnimeInfo(ctx context.Context, id string) (*DanDanAnimeInfoResult, error) {
+	globalID, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return nil, web.ErrBadRequestOf("invalid id")
 	}
-	platform, ssId, _, found := c.decodeGlobalID(globalId)
+	platform, ssID, _, found := c.decodeGlobalID(globalID)
 	if !found {
 		return nil, web.ErrBadRequestOf("invalid id")
 	}
-	scraper := danmaku.GetScraper(platform)
+	scraper := c.manager.GetScraper(platform)
 	if scraper == nil {
 		return nil, fmt.Errorf("unknown platform %s", platform)
 	}
-	media, err := scraper.Media(ssId)
+	media, err := scraper.Media(ctx, ssID)
 	if err != nil {
 		utils.ErrorLog(realTimeServiceC, err.Error())
 		return nil, err
 	}
 	media.DandanType()
 
-	animeId := c.getGlobalID(string(media.Platform), media.Id, "")
-	var eps = make([]EpisodeResult, 0, len(media.Episodes))
+	animeID := c.getGlobalID(string(media.Platform), media.ID, "")
+	animeIDStr := strconv.FormatInt(animeID, 10)
+	eps := make([]EpisodeResult, 0, len(media.Episodes))
 	for _, ep := range media.Episodes {
 		eps = append(eps, EpisodeResult{
-			SeasonId:      strconv.FormatInt(animeId, 10),
-			EpisodeId:     c.getGlobalID(string(media.Platform), media.Id, ep.Id),
+			SeasonID:      animeIDStr,
+			EpisodeID:     c.getGlobalID(string(media.Platform), media.ID, ep.ID),
 			EpisodeTitle:  ep.Title,
-			EpisodeNumber: ep.EpisodeId,
+			EpisodeNumber: ep.EpisodeID,
 		})
 	}
 
 	anime := &AnimeResult{
-		AnimeId:      animeId,
-		BangumiId:    strconv.FormatInt(animeId, 10),
+		AnimeID:      animeID,
+		BangumiID:    animeIDStr,
 		AnimeTitle:   media.Title,
 		Type:         string(media.Type),
 		TypeDesc:     media.TypeDesc,
-		ImageUrl:     media.Cover,
+		ImageURL:     media.Cover,
 		EpisodeCount: len(media.Episodes),
 		Episodes:     eps,
 		StartDate:    media.FormatPubTime(false),
 	}
 
-	result := &DanDanAnimeInfoResult{
-		DanDanResultInfo: DanDanResultInfo{Success: true},
-		Bangumi:          anime,
-	}
-	return result, nil
+	return &DanDanAnimeInfoResult{
+		Success: true,
+		Bangumi: anime,
+	}, nil
 }
