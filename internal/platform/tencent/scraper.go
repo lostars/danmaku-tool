@@ -2,18 +2,21 @@ package tencent
 
 import (
 	"bytes"
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"sync"
+
+	"golang.org/x/sync/errgroup"
+
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
 
-func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
+func (c *Client) Match(ctx context.Context, param danmaku.MatchParam) ([]*danmaku.Media, error) {
 	keyword := param.Title
 
 	searchParam := SearchParam{
@@ -36,8 +39,8 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 	if err != nil {
 		return nil, err
 	}
-	searchAPI := "https://pbaccess.video.qq.com/trpc.videosearch.mobile_search.MultiTerminalSearch/MbSearch?vversion_platform=2"
-	searchReq, err := http.NewRequest(http.MethodPost, searchAPI, bytes.NewBuffer(paramBytes))
+	const searchAPI = "https://pbaccess.video.qq.com/trpc.videosearch.mobile_search.MultiTerminalSearch/MbSearch?vversion_platform=2"
+	searchReq, err := http.NewRequestWithContext(ctx, http.MethodPost, searchAPI, bytes.NewReader(paramBytes))
 	if err != nil {
 		return nil, err
 	}
@@ -47,101 +50,103 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var searchResult SearchResult
-	err = utils.SafeDecodeOkResp(resp, &searchResult)
-	if err != nil {
+	if err := utils.DecodeOKResp(resp, &searchResult); err != nil {
 		return nil, err
 	}
 	if searchResult.Ret != 0 {
 		return nil, fmt.Errorf("search ret code: %v %s", searchResult.Ret, searchResult.Msg)
 	}
 
-	var itemList = make([]SearchResultItem, 0, 100)
+	itemList := make([]SearchResultItem, 0, len(searchResult.Data.NormalList.ItemList)+16)
 	if searchResult.Data.NormalList.ItemList != nil {
 		itemList = append(itemList, searchResult.Data.NormalList.ItemList...)
 	}
-	if searchResult.Data.AreaBoxList != nil {
-		for _, v := range searchResult.Data.AreaBoxList {
-			// 有时候从normalList不出数据，需要从areaBoxList中获取
-			if v.BoxId == "MainNeed" && v.ItemList != nil {
-				itemList = append(itemList, v.ItemList...)
-			}
+	for _, v := range searchResult.Data.AreaBoxList {
+		// 有时候从normalList不出数据，需要从areaBoxList中获取
+		if v.BoxID == "MainNeed" && v.ItemList != nil {
+			itemList = append(itemList, v.ItemList...)
 		}
 	}
 
 	// 数据去重
-	var data = make([]SearchResultItem, 0, len(itemList))
-	var count = make(map[string]bool, len(itemList))
+	data := make([]SearchResultItem, 0, len(itemList))
+	seen := make(map[string]struct{}, len(itemList))
 	for _, v := range itemList {
-		if count[v.VideoInfo.Title] {
+		if _, dup := seen[v.VideoInfo.Title]; dup {
 			continue
 		}
 		data = append(data, v)
-		count[v.VideoInfo.Title] = true
+		seen[v.VideoInfo.Title] = struct{}{}
 	}
 
 	// 并发处理 循环中需要获取剧集列表 4并发已足够再高就会触发限流
-	sem := make(chan struct{}, 4)
-	ch := make(chan *danmaku.Media, 4)
-	wg := sync.WaitGroup{}
+	cfg := c.manager.Config()
+	result := make([]*danmaku.Media, 0, len(data))
+	var (
+		mu sync.Mutex
+		g  errgroup.Group
+	)
+	g.SetLimit(4)
 	for _, v := range data {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(v SearchResultItem) {
-			defer wg.Done()
-			defer func() { <-sem }()
+		g.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			// 非本站视频
 			if !v.ValidEnName() {
-				return
+				return nil
 			}
 			// 检查 status
 			if v.VideoInfo.Status != 0 {
-				utils.InfoLog(danmaku.Tencent, "media not online", "title", v.VideoInfo.Title)
-				return
+				utils.InfoLog(string(danmaku.Tencent), "media not online", "title", v.VideoInfo.Title)
+				return nil
 			}
 			// 黑名单 基本都是外站视频
 			if tencentExcludeRegex.MatchString(v.VideoInfo.SubTitle) {
-				return
+				return nil
 			}
 			matchParam := danmaku.InternalMatchParam{
 				Title:   v.VideoInfo.Title,
 				Year:    v.VideoInfo.Year,
-				MediaId: v.Doc.Id,
+				MediaID: v.Doc.ID,
 			}
-			match := param.Match(matchParam)
-			utils.DebugLog(danmaku.Tencent, fmt.Sprintf("[%s] match [%s]: %v", v.VideoInfo.Title, param.Title, match))
+			match := param.Match(cfg, matchParam)
+			if utils.DebugEnabled() {
+				utils.DebugLog(string(danmaku.Tencent), fmt.Sprintf("[%s] match [%s]: %v", v.VideoInfo.Title, param.Title, match))
+			}
 			if !match {
-				return
+				return nil
 			}
 
-			var eps = make([]*danmaku.MediaEpisode, 0, v.VideoInfo.SubjectDoc.VideoNum)
+			eps := make([]*danmaku.MediaEpisode, 0, v.VideoInfo.SubjectDoc.VideoNum)
 			// 非搜索模式或者电影才获取ep列表
 			getEp := param.Mode != danmaku.Search || v.VideoInfo.VideoType == 1
 			if getEp {
-				seriesItems, e := c.series(v.Doc.Id)
+				seriesItems, e := c.series(ctx, v.Doc.ID)
 				if e != nil {
-					utils.ErrorLog(danmaku.Tencent, e.Error())
-					return
+					utils.ErrorLog(string(danmaku.Tencent), e.Error())
+					return nil
 				}
 				for i, ep := range seriesItems {
-					if ep.ItemParams.IsTrailer == "1" {
-						continue
-					}
-					// 有可能vid为空
-					if ep.ItemParams.VID == "" {
+					if ep.ItemParams.IsTrailer == "1" || ep.ItemParams.VID == "" {
 						continue
 					}
 					epTitle := ep.ItemParams.CTitleOutput
-					if epId, e := strconv.ParseInt(epTitle, 10, 64); e == nil {
-						epTitle = strconv.FormatInt(epId, 10)
+					if epID, e := strconv.ParseInt(epTitle, 10, 64); e == nil {
+						epTitle = strconv.FormatInt(epID, 10)
 					}
 					if epTitle == "" {
 						epTitle = strconv.FormatInt(int64(i+1), 10)
 					}
 					eps = append(eps, &danmaku.MediaEpisode{
-						Id:        ep.ItemParams.VID,
-						EpisodeId: epTitle,
+						ID:        ep.ItemParams.VID,
+						EpisodeID: epTitle,
 						Title:     ep.Title(),
 					})
 				}
@@ -153,11 +158,11 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 			}
 			typeStr := strconv.FormatInt(int64(v.VideoInfo.VideoType), 10)
 			media := &danmaku.Media{
-				Id:           v.Doc.Id,
+				ID:           v.Doc.ID,
 				InternalType: typeStr,
 				Desc:         v.VideoInfo.Desc,
 				Title:        v.VideoInfo.Title,
-				Cover:        v.VideoInfo.ImgUrl,
+				Cover:        v.VideoInfo.ImgURL,
 				Year:         v.VideoInfo.Year,
 				Episodes:     eps,
 				EpisodeCount: epCount,
@@ -165,40 +170,38 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 			}
 			media.MediaType(c)
 
-			ch <- media
-		}(v)
-
+			mu.Lock()
+			result = append(result, media)
+			mu.Unlock()
+			return nil
+		})
 	}
-	go func() {
-		wg.Wait()
-		close(ch)
-	}()
-	var result = make([]*danmaku.Media, 0, 100)
-	for m := range ch {
-		result = append(result, m)
-	}
+	_ = g.Wait()
 
 	return result, nil
 }
 
-func (c *client) GetDanmaku(id string) ([]*danmaku.StandardDanmaku, error) {
-	return c.getDanmakuByVid(id)
+func (c *Client) GetDanmaku(ctx context.Context, id string) ([]*danmaku.StandardDanmaku, error) {
+	return c.getDanmakuByVID(ctx, id)
 }
 
-func (c *client) Scrape(idStr string) error {
-	var isVID = len(idStr) == 11
-	var cid = idStr
+func (c *Client) Scrape(ctx context.Context, idStr string) error {
+	isVID := len(idStr) == 11
+	cid := idStr
 	// 是否只查询单集 如果是vid且获取到对应的cid，则只查询该ep
-	var onlyCurrentVID = false
+	onlyCurrentVID := false
 	if isVID {
 		// 反查cid 然后再继续查询剧集
-		series, err := c.doSeriesRequest("", idStr, SeriesInfoPageId, "")
+		series, err := c.doSeriesRequest(ctx, "", idStr, SeriesInfoPageID, "")
 		if err != nil {
 			return err
 		}
 		infos, err := series.series()
 		if err != nil {
 			return err
+		}
+		if len(infos) == 0 {
+			return fmt.Errorf("%s has no series info", idStr)
 		}
 		epCID := infos[0].ItemParams.ReportCID
 		if epCID == "" {
@@ -208,15 +211,19 @@ func (c *client) Scrape(idStr string) error {
 		onlyCurrentVID = true
 	}
 
-	eps, err := c.series(cid)
+	eps, err := c.series(ctx, cid)
 	if err != nil {
 		return err
 	}
-	if len(eps) <= 0 {
+	if len(eps) == 0 {
 		return nil
 	}
 
+	saveRoot := c.manager.Config().SavePath
 	for _, ep := range eps {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		// 只获取对应ep数据
 		if onlyCurrentVID && ep.ItemParams.VID != idStr {
 			continue
@@ -225,36 +232,36 @@ func (c *client) Scrape(idStr string) error {
 			continue
 		}
 
-		path := filepath.Join(config.GetConfig().SavePath, danmaku.Tencent, ep.ItemParams.CID)
+		saveDir := filepath.Join(saveRoot, string(danmaku.Tencent), ep.ItemParams.CID)
 		serializer := &danmaku.SerializerData{
-			EpisodeId: ep.ItemParams.VID,
-			SeasonId:  cid,
+			EpisodeID: ep.ItemParams.VID,
+			SeasonID:  cid,
 			Platform:  danmaku.Tencent,
-			FullPath:  path,
+			FullPath:  saveDir,
 			Filename:  ep.ItemParams.VID,
 		}
-		if err = danmaku.CheckFile(serializer); err != nil {
-			utils.ErrorLog(danmaku.Tencent, err.Error())
+		if err = c.manager.CheckFile(serializer); err != nil {
+			utils.ErrorLog(string(danmaku.Tencent), err.Error())
 			continue
 		}
-		if v, err := strconv.ParseInt(ep.ItemParams.Duration, 10, 64); err == nil {
+		if v, parseErr := strconv.ParseInt(ep.ItemParams.Duration, 10, 64); parseErr == nil {
 			serializer.DurationInMills = v * 1000
 		} else {
-			utils.ErrorLog(danmaku.Tencent, "duration is not number", "vid", ep.ItemParams.VID, "duration", ep.ItemParams.Duration)
+			utils.ErrorLog(string(danmaku.Tencent), "duration is not number", "vid", ep.ItemParams.VID, "duration", ep.ItemParams.Duration)
 		}
 
-		serializer.Data, err = c.getDanmakuByVid(ep.ItemParams.VID)
+		serializer.Data, err = c.getDanmakuByVID(ctx, ep.ItemParams.VID)
 		if err != nil {
-			utils.ErrorLog(danmaku.Tencent, fmt.Sprintf("get danmaku by vid error: %s", err.Error()))
+			utils.ErrorLog(string(danmaku.Tencent), "get danmaku by vid error", "vid", ep.ItemParams.VID, "error", err)
 			continue
 		}
 
-		danmaku.WriteFile(serializer)
+		c.manager.WriteFile(serializer)
 
-		utils.InfoLog(danmaku.Tencent, "ep scraped done", "vid", ep.ItemParams.VID, "size", len(serializer.Data))
+		utils.InfoLog(string(danmaku.Tencent), "ep scraped done", "vid", ep.ItemParams.VID, "size", len(serializer.Data))
 	}
 
-	utils.InfoLog(danmaku.Tencent, "danmaku scraped done", "cid", cid)
+	utils.InfoLog(string(danmaku.Tencent), "danmaku scraped done", "cid", cid)
 
 	return nil
 }

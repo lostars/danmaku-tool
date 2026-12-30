@@ -1,15 +1,18 @@
 package tencent
 
 import (
+	"regexp"
+
 	"danmaku-tool/internal/danmaku"
 	"danmaku-tool/internal/utils"
-	"regexp"
 )
 
 var tencentExcludeRegex = regexp.MustCompile(`(全网搜|外站)`)
 
-const SeriesEPPageId = "vsite_episode_list"
-const SeriesInfoPageId = "detail_page_introduction"
+const (
+	SeriesEPPageID   = "vsite_episode_list"
+	SeriesInfoPageID = "detail_page_introduction"
+)
 
 type SeriesTab struct {
 	Begin       int    `json:"begin"`
@@ -47,15 +50,14 @@ func (s SeriesItem) Title() string {
 	return s.ItemParams.CTitleOutput
 }
 
-func (c *client) Type(internalType string) danmaku.MediaType {
-	switch internalType {
-	case "1":
+func (c *Client) Type(internalType string) danmaku.MediaType {
+	if internalType == "1" {
 		return danmaku.Movie
 	}
 	return danmaku.Series
 }
 
-func (c *client) TypeDesc(internalType string) string {
+func (c *Client) TypeDesc(internalType string) string {
 	return typeDescMap[internalType]
 }
 
@@ -69,7 +71,7 @@ var typeDescMap = map[string]string{
 }
 
 type SeriesItem struct {
-	ItemId     string `json:"item_id"`
+	ItemID     string `json:"item_id"`
 	ItemType   string `json:"item_type"` // =28 一部电影的 多集？
 	ItemParams struct {
 		// 以下是 page_id=vsite_episode_list 返回的剧集ep信息
@@ -93,7 +95,7 @@ type SeriesItem struct {
 		// 剧集集数
 		EpisodeAll string `json:"episode_all"`
 		// 1=已完结？需要确认
-		AnimeUpdateStatusId string `json:"anime_update_status_id"`
+		AnimeUpdateStatusID string `json:"anime_update_status_id"`
 	} `json:"item_params"`
 }
 
@@ -101,13 +103,14 @@ type SeriesReqParam struct {
 	HasCache   int                `json:"has_cache"`
 	PageParams SeriesReqPageParam `json:"page_params"`
 }
+
 type SeriesReqPageParam struct {
 	ReqFrom string `json:"req_from"`
 	// detail_page_introduction 获取剧集信息
 	// vsite_episode_list 剧集ep信息
-	PageId         string `json:"page_id"`
+	PageID         string `json:"page_id"`
 	PageType       string `json:"page_type"`
-	IdType         string `json:"id_type"`
+	IDType         string `json:"id_type"`
 	PageSize       string `json:"page_size"`
 	CID            string `json:"cid"` // 剧集id
 	VID            string `json:"vid"` // 视频id
@@ -137,7 +140,7 @@ type SeriesResult struct {
 type DanmakuResult struct {
 	BarrageList []struct {
 		Content    string `json:"content"`
-		Id         string `json:"id"`
+		ID         string `json:"id"`
 		UpCount    string `json:"up_count"`    // 点赞数？
 		CreateTime string `json:"create_time"` // 1715077975
 		// {\"color\":\"ffffff\",\"gradient_colors\":[\"44EB1F\",\"44EB1F\"],\"position\":1}
@@ -174,7 +177,7 @@ type SearchResult struct {
 			ItemList []SearchResultItem `json:"itemList"`
 		} `json:"normalList"`
 		AreaBoxList []struct {
-			BoxId    string             `json:"boxId"`
+			BoxID    string             `json:"boxId"`
 			ItemList []SearchResultItem `json:"itemList"`
 		} `json:"areaBoxList"`
 	} `json:"data"`
@@ -182,12 +185,12 @@ type SearchResult struct {
 
 type SearchResultItem struct {
 	Doc struct {
-		Id string `json:"id"` // civ 重要数据 用于获取vid
+		ID string `json:"id"` // civ 重要数据 用于获取vid
 	} `json:"doc"`
 	VideoInfo struct {
 		VideoType int    `json:"videoType"` // 上面定义的Type
 		Desc      string `json:"descrip"`
-		ImgUrl    string `json:"imgUrl"`
+		ImgURL    string `json:"imgUrl"`
 		TypeName  string `json:"typeName"` // 电视剧/电影
 		// 年份
 		Year       int    `json:"year"`
@@ -232,7 +235,7 @@ type SearchParam struct {
 	SearchDataKey string          `json:"searchDatakey"`
 	TransInfo     string          `json:"transInfo"`
 	NeedQc        bool            `json:"isneedQc"` // true
-	PreQid        string          `json:"preQid"`
+	PreQID        string          `json:"preQid"`
 	AdClientInfo  string          `json:"adClientInfo"`
 	ExtraInfo     SearchExtraInfo `json:"extraInfo"`
 }
@@ -242,6 +245,6 @@ type SearchExtraInfo struct {
 	MultiTerminalPc string `json:"multi_terminal_pc"`
 	ThemeType       string `json:"themeType"`
 	// 该字段应该是一个 json 字符串，如果错误的传递成 {} 或者其他非法json，可能导致接口无法搜索出数据
-	SugRelatedIds string `json:"sugRelatedIds"`
+	SugRelatedIDs string `json:"sugRelatedIds"`
 	AppVersion    string `json:"appVersion"`
 }

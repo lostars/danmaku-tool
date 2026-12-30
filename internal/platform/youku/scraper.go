@@ -1,38 +1,43 @@
 package youku
 
 import (
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
 
-func (c *client) Scrape(id string) error {
+func (c *Client) Scrape(ctx context.Context, id string) error {
 	// check showId first
-	media, err := c.Media(id)
+	media, err := c.Media(ctx, id)
 	if err == nil {
-		if len(media.Episodes) <= 0 {
-			return fmt.Errorf("get ep failed, invalid showId")
+		if len(media.Episodes) == 0 {
+			return errors.New("get ep failed, invalid showId")
 		}
 		for _, ep := range media.Episodes {
-			if err := c.scrapeById(ep.Id); err != nil {
-				utils.ErrorLog(danmaku.Youku, fmt.Sprintf("%s scrape failed: %s", ep.Id, err.Error()))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err := c.scrapeByID(ctx, ep.ID); err != nil {
+				utils.ErrorLog(string(danmaku.Youku), "scrape failed", "epId", ep.ID, "error", err)
 			}
 		}
 
 		return nil
 	}
 
-	return c.scrapeById(id)
+	return c.scrapeByID(ctx, id)
 }
 
-func (c *client) scrapeById(vid string) error {
-	info, _, err := c.videoInfo(vid)
+func (c *Client) scrapeByID(ctx context.Context, vid string) error {
+	info, _, err := c.videoInfo(ctx, vid)
 	if err != nil {
 		return err
 	}
@@ -42,33 +47,33 @@ func (c *client) scrapeById(vid string) error {
 		return err
 	}
 
-	path := filepath.Join(config.GetConfig().SavePath, danmaku.Youku, info.ShowId)
+	saveDir := filepath.Join(c.manager.Config().SavePath, string(danmaku.Youku), info.ShowID)
 	serializer := &danmaku.SerializerData{
-		EpisodeId:       vid,
-		SeasonId:        info.ShowId,
+		EpisodeID:       vid,
+		SeasonID:        info.ShowID,
 		DurationInMills: int64(durationInSeconds * 1000),
 		Platform:        danmaku.Youku,
-		FullPath:        path,
+		FullPath:        saveDir,
 		Filename:        vid,
 	}
-	if err = danmaku.CheckFile(serializer); err != nil {
+	if err := c.manager.CheckFile(serializer); err != nil {
 		return err
 	}
 
 	// 1分钟分片
 	segmentsLen := int(durationInSeconds/60 + 1)
 
-	serializer.Data = c.scrapeDanmaku(vid, segmentsLen)
+	serializer.Data = c.scrapeDanmaku(ctx, vid, segmentsLen)
 
-	danmaku.WriteFile(serializer)
+	c.manager.WriteFile(serializer)
 
 	return nil
 }
 
-func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
+func (c *Client) Match(ctx context.Context, param danmaku.MatchParam) ([]*danmaku.Media, error) {
 	keyword := param.Title
 
-	params := map[string]interface{}{
+	params := map[string]any{
 		"searchType": 1,
 		"keyword":    keyword,
 		"pg":         1,
@@ -82,25 +87,34 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 		"pcKuFlixMode": 1,
 	}
 
-	urlParams, _, err := c.sign(params, search)
+	urlParams, _, tk, err := c.sign(params, search)
 	if err != nil {
 		return nil, err
 	}
-	paramsBytes, _ := json.Marshal(params)
+	paramsBytes, err := json.Marshal(params)
+	if err != nil {
+		return nil, err
+	}
 	urlParams.Set("data", string(paramsBytes))
 
 	api := fmt.Sprintf("https://acs.youku.com/h5/%s/2.0/?%s", search.api, urlParams.Encode())
-	req, _ := http.NewRequest(http.MethodGet, api, nil)
-	c.setReq(req)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
+	if err != nil {
+		return nil, err
+	}
+	c.setReq(req, tk)
 
 	resp, err := c.DoReq(req)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var apiResult APIResult
-	err = utils.SafeDecodeOkResp(resp, &apiResult)
-	if err != nil {
+	if err := utils.DecodeOKResp(resp, &apiResult); err != nil {
 		return nil, err
 	}
 	if !apiResult.success() {
@@ -110,13 +124,10 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 		return nil, fmt.Errorf("empty nodes: %s", keyword)
 	}
 
-	var result = make([]*danmaku.Media, 0, len(apiResult.Data.Nodes))
+	cfg := c.manager.Config()
+	result := make([]*danmaku.Media, 0, len(apiResult.Data.Nodes))
 	for _, n := range apiResult.Data.Nodes {
-		if len(n.Nodes) == 0 {
-			continue
-		}
-		// 没有基础信息
-		if len(n.Nodes[0].Nodes) < 1 {
+		if len(n.Nodes) == 0 || len(n.Nodes[0].Nodes) < 1 {
 			continue
 		}
 		mediaInfo := n.Nodes[0].Nodes[0].Data
@@ -124,8 +135,7 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 			continue
 		}
 		// 过滤标签
-		tag := mediaInfo.PosterDTO.IconCorner.TagText
-		if blacklistRegex.MatchString(tag) {
+		if blacklistRegex.MatchString(mediaInfo.PosterDTO.IconCorner.TagText) {
 			continue
 		}
 		// 过滤黑名单分类
@@ -141,10 +151,12 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 		matchParam := danmaku.InternalMatchParam{
 			Title:   mediaInfo.TempTitle,
 			Year:    int(year),
-			MediaId: mediaInfo.RealShowId,
+			MediaID: mediaInfo.RealShowID,
 		}
-		match := param.Match(matchParam)
-		utils.DebugLog(danmaku.Youku, fmt.Sprintf("[%s] match [%s]: %v", mediaInfo.TempTitle, param.Title, match))
+		match := param.Match(cfg, matchParam)
+		if utils.DebugEnabled() {
+			utils.DebugLog(string(danmaku.Youku), fmt.Sprintf("[%s] match [%s]: %v", mediaInfo.TempTitle, param.Title, match))
+		}
 		if !match {
 			continue
 		}
@@ -153,14 +165,14 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 			continue
 		}
 
-		typeStr := strconv.FormatInt(int64(mediaInfo.CateId), 10)
+		typeStr := strconv.FormatInt(int64(mediaInfo.CateID), 10)
 		media := &danmaku.Media{
-			Id:           mediaInfo.RealShowId,
+			ID:           mediaInfo.RealShowID,
 			Title:        mediaInfo.TempTitle,
 			Desc:         mediaInfo.Info,
 			InternalType: typeStr,
 			Year:         int(year),
-			Cover:        mediaInfo.ThumbUrl,
+			Cover:        mediaInfo.ThumbURL,
 			Platform:     danmaku.Youku,
 		}
 		media.MediaType(c)
@@ -168,16 +180,17 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 		var eps []*danmaku.MediaEpisode
 		if mediaInfo.Cats == "电影" {
 			// 获取videoId
-			vid := c.getVID(mediaInfo.RealShowId)
+			vid := c.getVID(ctx, mediaInfo.RealShowID)
 			if vid == "" {
 				continue
 			}
-			eps = make([]*danmaku.MediaEpisode, 0, 1)
-			eps = append(eps, &danmaku.MediaEpisode{
-				Id:        vid,
-				Title:     mediaInfo.TempTitle,
-				EpisodeId: mediaInfo.TempTitle,
-			})
+			eps = []*danmaku.MediaEpisode{
+				{
+					ID:        vid,
+					Title:     mediaInfo.TempTitle,
+					EpisodeID: mediaInfo.TempTitle,
+				},
+			}
 		} else {
 			// 剧集
 			data := n.Nodes[0]
@@ -187,17 +200,14 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 
 			eps = make([]*danmaku.MediaEpisode, 0, len(data.Nodes))
 			for _, epInfo := range data.Nodes {
-				episodeId := epInfo.Data.ShowVideoStage
-				if episodeId == "" {
-					continue
-				}
-				if danmaku.InvalidEpTitle(epInfo.Data.Title) {
+				episodeID := epInfo.Data.ShowVideoStage
+				if episodeID == "" || danmaku.InvalidEpTitle(epInfo.Data.Title) {
 					continue
 				}
 				eps = append(eps, &danmaku.MediaEpisode{
-					Id:        epInfo.Data.VideoId,
+					ID:        epInfo.Data.VideoID,
 					Title:     epInfo.Data.Title,
-					EpisodeId: episodeId,
+					EpisodeID: episodeID,
 				})
 			}
 		}
@@ -210,9 +220,8 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 	return result, nil
 }
 
-func (c *client) GetDanmaku(id string) ([]*danmaku.StandardDanmaku, error) {
-
-	info, _, err := c.videoInfo(id)
+func (c *Client) GetDanmaku(ctx context.Context, id string) ([]*danmaku.StandardDanmaku, error) {
+	info, _, err := c.videoInfo(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -222,5 +231,5 @@ func (c *client) GetDanmaku(id string) ([]*danmaku.StandardDanmaku, error) {
 		return nil, err
 	}
 
-	return c.scrapeDanmaku(id, int(duration/60+1)), nil
+	return c.scrapeDanmaku(ctx, id, int(duration/60+1)), nil
 }

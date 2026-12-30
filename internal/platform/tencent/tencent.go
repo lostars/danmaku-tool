@@ -2,49 +2,56 @@ package tencent
 
 import (
 	"bytes"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
+	"cmp"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"sync"
+
+	"golang.org/x/sync/errgroup"
+
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
 
-func (c *client) Init() error {
-	if ok := danmaku.InitPlatformClient(&c.PlatformClient, danmaku.Tencent); !ok {
-		return nil
-	}
-	danmaku.RegisterScraper(c)
-	return nil
+type Client struct {
+	danmaku.PlatformClient
+	manager *danmaku.Manager
 }
 
 func init() {
-	danmaku.Register(&client{})
+	danmaku.RegisterPlatformFactory(danmaku.Tencent, newClient)
 }
 
-type client struct {
-	danmaku.PlatformClient
+func newClient(_ context.Context, m *danmaku.Manager) (danmaku.Scraper, error) {
+	c := &Client{manager: m}
+	if ok := danmaku.InitPlatformClient(&c.PlatformClient, m.Config(), danmaku.Tencent); !ok {
+		return nil, nil
+	}
+	return c, nil
 }
 
-func (c *client) CheckEm() bool {
+func (c *Client) CheckEm() bool {
 	return false
 }
 
-func (c *client) Platform() danmaku.Platform {
+func (c *Client) Platform() danmaku.Platform {
 	return danmaku.Tencent
 }
 
-func (c *client) doSeriesRequest(cid, vid string, pageId, pageContent string) (*SeriesResult, error) {
-	var seriesReqParam = SeriesReqParam{
+func (c *Client) doSeriesRequest(ctx context.Context, cid, vid, pageID, pageContent string) (*SeriesResult, error) {
+	seriesReqParam := SeriesReqParam{
 		HasCache: 1,
 		PageParams: SeriesReqPageParam{
 			ReqFrom:        "web_vsite",
-			PageId:         pageId,
+			PageID:         pageID,
 			PageType:       "detail_operation",
-			IdType:         "1",
+			IDType:         "1",
 			CID:            cid,
 			VID:            vid,
 			DetailPageType: "1",
@@ -62,90 +69,96 @@ func (c *client) doSeriesRequest(cid, vid string, pageId, pageContent string) (*
 		"vversion_platform": {"2"},
 	}
 	seriesAPI := "https://pbaccess.video.qq.com/trpc.universal_backend_service.page_server_rpc.PageServer/GetPageData?" + query.Encode()
-	req, _ := http.NewRequest(http.MethodPost, seriesAPI, bytes.NewBuffer(jsonBytes))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, seriesAPI, bytes.NewReader(jsonBytes))
+	if err != nil {
+		return nil, err
+	}
 	c.setRequest(req)
 	seriesResp, err := c.DoReq(req)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(seriesResp.Body)
+		_ = seriesResp.Body.Close()
+	}()
 
 	var seriesResult SeriesResult
-	err = utils.SafeDecodeOkResp(seriesResp, &seriesResult)
-	if err != nil {
+	if err := utils.DecodeOKResp(seriesResp, &seriesResult); err != nil {
 		return nil, err
 	}
 	return &seriesResult, nil
 }
 
-func (c *client) series(cid string) ([]*SeriesItem, error) {
+func (c *Client) series(ctx context.Context, cid string) ([]*SeriesItem, error) {
 	// 获取剧集信息
-	seriesResult, err := c.doSeriesRequest(cid, "", SeriesEPPageId, "")
+	seriesResult, err := c.doSeriesRequest(ctx, cid, "", SeriesEPPageID, "")
 	if err != nil {
 		return nil, err
 	}
 
 	// 获取当前tab剧集信息
-	var eps = make([]*SeriesItem, 0, 500)
 	data, err := seriesResult.series()
 	if err != nil {
 		return nil, err
 	}
+	eps := make([]*SeriesItem, 0, max(len(data), 64))
 	eps = append(eps, data...)
 
 	// 解析剧集信息，可能会有多个tab
 	tabStr := seriesResult.Data.ModuleListData[0].ModuleData[0].ModuleParams.Tabs
 	if tabStr == "" {
-		utils.DebugLog(danmaku.Tencent, "series has no tabs", "cid", cid)
+		utils.DebugLog(string(danmaku.Tencent), "series has no tabs", "cid", cid)
 		return eps, nil
 	}
 	var tabs []SeriesTab
-	err = json.Unmarshal([]byte(tabStr), &tabs)
-	if err != nil {
+	if err := json.Unmarshal([]byte(tabStr), &tabs); err != nil {
 		return nil, err
 	}
 
-	// 并发获取 可能会出现超长tabs 比如火影
-	wg := sync.WaitGroup{}
-	ch := make(chan []*SeriesItem, len(tabs))
-	wg.Add(len(tabs))
-	for _, t := range tabs {
-		go func(tab SeriesTab) {
-			defer wg.Done()
-			if tab.Selected {
-				return
+	// 并发获取（限制并发数避免超长 tabs 如火影触发限流）
+	var (
+		mu sync.Mutex
+		g  errgroup.Group
+	)
+	g.SetLimit(max(c.MaxWorker, 1))
+	for _, tab := range tabs {
+		if tab.Selected {
+			continue
+		}
+		g.Go(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			tabSeries, e := c.doSeriesRequest(cid, "", SeriesEPPageId, tab.PageContext)
+			tabSeries, e := c.doSeriesRequest(ctx, cid, "", SeriesEPPageID, tab.PageContext)
 			if e != nil {
-				utils.ErrorLog(danmaku.Tencent, e.Error())
-				return
+				utils.ErrorLog(string(danmaku.Tencent), e.Error())
+				return nil
 			}
 			d, e := tabSeries.series()
 			if e != nil {
-				utils.ErrorLog(danmaku.Tencent, e.Error())
-				return
+				utils.ErrorLog(string(danmaku.Tencent), e.Error())
+				return nil
 			}
-			ch <- d
-		}(t)
+			mu.Lock()
+			eps = append(eps, d...)
+			mu.Unlock()
+			return nil
+		})
 	}
-	go func() {
-		wg.Wait()
-		close(ch)
-	}()
-	for ep := range ch {
-		eps = append(eps, ep...)
-	}
+	_ = g.Wait()
 
 	// 重新排序
-	sort.Slice(eps, func(i, j int) bool {
-		iVal, _ := strconv.ParseInt(eps[i].ItemParams.Title, 10, 64)
-		jVal, _ := strconv.ParseInt(eps[j].ItemParams.Title, 10, 64)
-		return iVal < jVal
+	slices.SortFunc(eps, func(a, b *SeriesItem) int {
+		aVal, _ := strconv.ParseInt(a.ItemParams.Title, 10, 64)
+		bVal, _ := strconv.ParseInt(b.ItemParams.Title, 10, 64)
+		return cmp.Compare(aVal, bVal)
 	})
 
 	return eps, nil
 }
 
-func (c *client) getDanmakuByVid(vid string) ([]*danmaku.StandardDanmaku, error) {
+func (c *Client) getDanmakuByVID(ctx context.Context, vid string) ([]*danmaku.StandardDanmaku, error) {
 	param := map[string]string{
 		"vid":            vid,
 		"engine_version": "2.1.10",
@@ -154,61 +167,41 @@ func (c *client) getDanmakuByVid(vid string) ([]*danmaku.StandardDanmaku, error)
 	if err != nil {
 		return nil, err
 	}
-	configAPI := "https://pbaccess.video.qq.com/trpc.barrage.custom_barrage.CustomBarrage/GetDMStartUpConfig"
-	req, _ := http.NewRequest(http.MethodPost, configAPI, bytes.NewBuffer(configBytes))
+	const configAPI = "https://pbaccess.video.qq.com/trpc.barrage.custom_barrage.CustomBarrage/GetDMStartUpConfig"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, configAPI, bytes.NewReader(configBytes))
+	if err != nil {
+		return nil, err
+	}
 	c.setRequest(req)
-	resp, e := c.DoReq(req)
-	if e != nil {
-		return nil, e
+	resp, err := c.DoReq(req)
+	if err != nil {
+		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
+
 	var segmentResult DanmakuSegmentResult
-	e = utils.SafeDecodeOkResp(resp, &segmentResult)
-	if e != nil {
-		return nil, e
+	if err := utils.DecodeOKResp(resp, &segmentResult); err != nil {
+		return nil, err
 	}
-	var segmentsLen = len(segmentResult.Data.SegmentIndex)
-	if segmentResult.Data.SegmentIndex == nil || segmentsLen <= 0 {
+	segmentsLen := len(segmentResult.Data.SegmentIndex)
+	if segmentsLen <= 0 {
 		return nil, fmt.Errorf("no segments vid: %s", vid)
 	}
-	utils.DebugLog(danmaku.Tencent, fmt.Sprintf("danmaku segments size: %v", segmentsLen), "vid", vid)
+	utils.DebugLog(string(danmaku.Tencent), "danmaku segments size", "size", segmentsLen, "vid", vid)
 
-	tasks := make(chan task, c.MaxWorker)
-	ch := make(chan []*danmaku.StandardDanmaku, c.MaxWorker)
-	var wg sync.WaitGroup
-	for w := 0; w < c.MaxWorker; w++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			for t := range tasks {
-				data := c.scrape(t.vid, t.segment)
-				if len(data) <= 0 {
-					continue
-				}
-				ch <- data
-			}
-		}(w)
+	items := make([]task, 0, segmentsLen)
+	for _, v := range segmentResult.Data.SegmentIndex {
+		items = append(items, task{vid: vid, segment: v.SegmentName})
 	}
 
-	go func() {
-		for _, v := range segmentResult.Data.SegmentIndex {
-			tasks <- task{
-				vid:     vid,
-				segment: v.SegmentName,
-			}
-		}
-		close(tasks)
-	}()
-
-	go func() {
-		wg.Wait()
-		close(ch)
-	}()
-	var result = make([]*danmaku.StandardDanmaku, 0, 50000)
-	for m := range ch {
-		result = append(result, m...)
-	}
-
-	return result, nil
+	return danmaku.FetchSegments(ctx, c.MaxWorker, items, func(ctx context.Context, t task) ([]*danmaku.StandardDanmaku, error) {
+		return c.scrape(ctx, t.vid, t.segment)
+	}, func(_ task, err error) {
+		utils.ErrorLog(string(danmaku.Tencent), err.Error())
+	}), nil
 }
 
 type task struct {
@@ -216,71 +209,71 @@ type task struct {
 	segment string
 }
 
-func (c *client) scrape(vid, segment string) []*danmaku.StandardDanmaku {
-	//https://dm.video.qq.com/barrage/segment/{vid}/{segment}
-	api := fmt.Sprintf("https://dm.video.qq.com/barrage/segment/%s/%s", vid, segment)
+func (c *Client) scrape(ctx context.Context, vid, segment string) ([]*danmaku.StandardDanmaku, error) {
+	// https://dm.video.qq.com/barrage/segment/{vid}/{segment}
+	api := "https://dm.video.qq.com/barrage/segment/" + vid + "/" + segment
 
-	req, err := http.NewRequest(http.MethodGet, api, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
 	if err != nil {
-		utils.ErrorLog(danmaku.Tencent, err.Error())
-		return nil
+		return nil, err
 	}
 	resp, err := c.DoReq(req)
 	if err != nil {
-		utils.ErrorLog(danmaku.Tencent, err.Error())
-		return nil
+		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var danmakuResult DanmakuResult
-	err = utils.SafeDecodeOkResp(resp, &danmakuResult)
-	if err != nil {
-		utils.ErrorLog(danmaku.Tencent, err.Error())
-		return nil
+	if err := utils.DecodeOKResp(resp, &danmakuResult); err != nil {
+		return nil, err
 	}
 
-	var result = make([]*danmaku.StandardDanmaku, 0, len(danmakuResult.BarrageList))
+	result := make([]*danmaku.StandardDanmaku, 0, len(danmakuResult.BarrageList))
 	for _, v := range danmakuResult.BarrageList {
 		offset, err := strconv.ParseInt(v.TimeOffset, 10, 64)
 		if err != nil {
-			utils.ErrorLog(danmaku.Tencent, "invalid offset", "vid", vid, "offset", v.TimeOffset)
+			utils.ErrorLog(string(danmaku.Tencent), "invalid offset", "vid", vid, "offset", v.TimeOffset)
 			continue
 		}
 
-		// 解析颜色
-		var color DanmakuColorResult
-		var mode = danmaku.NormalMode
-		var colorValue = danmaku.WhiteColor
-		if err := json.Unmarshal([]byte(v.ContentStyle), &color); err == nil {
-			switch color.Position {
-			case 2:
-				mode = danmaku.TopMode
-			case 3:
-				mode = danmaku.BottomMode
-			}
-			var colorStr = color.Color
-			if len(color.GradientColors) > 0 {
-				colorStr = color.GradientColors[0]
-			}
-			value, err := strconv.ParseUint(colorStr, 16, 32)
-			if err == nil {
-				colorValue = int(value)
+		// 解析颜色（空字符串跳过 JSON 反序列化）
+		mode := danmaku.NormalMode
+		colorValue := danmaku.WhiteColor
+		if v.ContentStyle != "" {
+			var color DanmakuColorResult
+			if err := json.Unmarshal([]byte(v.ContentStyle), &color); err == nil {
+				switch color.Position {
+				case 2:
+					mode = danmaku.TopMode
+				case 3:
+					mode = danmaku.BottomMode
+				}
+				colorStr := color.Color
+				if len(color.GradientColors) > 0 {
+					colorStr = color.GradientColors[0]
+				}
+				if value, err := strconv.ParseUint(colorStr, 16, 32); err == nil {
+					colorValue = int(value)
+				}
 			}
 		}
 
-		r := &danmaku.StandardDanmaku{
+		result = append(result, &danmaku.StandardDanmaku{
 			Content:     v.Content,
 			OffsetMills: offset,
 			Mode:        mode,
 			Color:       colorValue,
 			Platform:    danmaku.Tencent,
-		}
-		result = append(result, r)
+		})
 	}
 
-	return result
+	return result, nil
 }
 
-func (c *client) setRequest(req *http.Request) {
+func (c *Client) setRequest(req *http.Request) {
 	req.Header.Set("Cookie", c.Cookie)
 	req.Header.Set("Origin", "https://v.qq.com/")
 	req.Header.Set("Referer", "https://v.qq.com/")
@@ -292,32 +285,28 @@ func (c *client) setRequest(req *http.Request) {
 }
 
 func (s *SeriesResult) series() ([]*SeriesItem, error) {
-	var eps = make([]*SeriesItem, 0, 500)
 	// 返回结果检查
 	if s.Ret != 0 {
 		return nil, fmt.Errorf("series result: %v %s", s.Ret, s.Msg)
 	}
-	if len(s.Data.ModuleListData) <= 0 {
-		return nil, fmt.Errorf("empty ModuleListData")
+	if len(s.Data.ModuleListData) == 0 {
+		return nil, errors.New("empty ModuleListData")
 	}
 	d := s.Data.ModuleListData[0]
-	if len(d.ModuleData) <= 0 {
-		return nil, fmt.Errorf("empty ModuleData")
+	if len(d.ModuleData) == 0 {
+		return nil, errors.New("empty ModuleData")
 	}
 
 	piece := d.ModuleData[0].ItemDataLists.ItemData
-	if len(piece) <= 0 {
-		return eps, nil
-	}
-
-	for _, v := range piece {
-		eps = append(eps, &v)
+	eps := make([]*SeriesItem, 0, len(piece))
+	for i := range piece {
+		eps = append(eps, &piece[i])
 	}
 	return eps, nil
 }
 
-func (c *client) Media(id string) (*danmaku.Media, error) {
-	infoResult, err := c.doSeriesRequest(id, "", SeriesInfoPageId, "")
+func (c *Client) Media(ctx context.Context, id string) (*danmaku.Media, error) {
+	infoResult, err := c.doSeriesRequest(ctx, id, "", SeriesInfoPageID, "")
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +321,7 @@ func (c *client) Media(id string) (*danmaku.Media, error) {
 
 	year, _ := strconv.ParseInt(info.Year, 10, 64)
 	media := &danmaku.Media{
-		Id:           info.ReportCID,
+		ID:           info.ReportCID,
 		Title:        info.Title,
 		InternalType: info.Type,
 		Cover:        info.NewPicVt,
@@ -341,18 +330,18 @@ func (c *client) Media(id string) (*danmaku.Media, error) {
 	}
 	media.MediaType(c)
 
-	items, err := c.series(id)
+	items, err := c.series(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	var eps = make([]*danmaku.MediaEpisode, 0, len(items))
+	eps := make([]*danmaku.MediaEpisode, 0, len(items))
 	for _, ep := range items {
 		if !ep.validEP() {
 			continue
 		}
 		eps = append(eps, &danmaku.MediaEpisode{
-			Id:        ep.ItemParams.VID,
-			EpisodeId: ep.ItemParams.Title,
+			ID:        ep.ItemParams.VID,
+			EpisodeID: ep.ItemParams.Title,
 			Title:     ep.Title(),
 		})
 	}

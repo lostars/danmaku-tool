@@ -1,63 +1,57 @@
 package emby
 
 import (
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
-	"encoding/json"
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"time"
+
+	"danmaku-tool/internal/config"
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
 
-type client struct {
+type Client struct {
 	httpClient       *http.Client
 	user, token, url string
 }
 
-func (c client) Priority() int {
-	return 10
+func init() {
+	danmaku.RegisterMetadataFactory(danmaku.Emby, newClient)
 }
 
-func (c client) Source() danmaku.Source {
+func newClient(cfg *config.DanmakuConfig) (danmaku.MetadataService, error) {
+	conf := cfg.Emby
+	if conf.Token == "" || conf.User == "" || conf.URL == "" {
+		utils.InfoLog(string(danmaku.Emby), "emby is not configured")
+		return nil, nil
+	}
+	return &Client{
+		httpClient: danmaku.NewHTTPClient(10*time.Second, 4),
+		user:       conf.User,
+		token:      conf.Token,
+		url:        conf.URL,
+	}, nil
+}
+
+func (c *Client) Source() danmaku.Source {
 	return danmaku.Emby
 }
 
-func init() {
-	danmaku.Register(&client{})
-}
-
-func (c client) AsyncInit() error {
-	conf := config.GetConfig().Emby
-	if conf.Token != "" && conf.User != "" && conf.Url != "" {
-		c.httpClient = &http.Client{Timeout: 10 * time.Second}
-		c.user = conf.User
-		c.token = conf.Token
-		c.url = conf.Url
-		danmaku.RegisterMetadata(c)
-	} else {
-		utils.InfoLog(danmaku.Emby, fmt.Sprintf("[%s] is not configured", danmaku.Emby))
-		return nil
-	}
-
-	// test api
+func (c *Client) Ping(ctx context.Context) error {
 	api := fmt.Sprintf("%s/emby/Users/%s", c.url, c.user)
-	result := map[string]interface{}{}
-	if err := c.doEmbyGet(api, &result); err != nil {
-		utils.ErrorLog(danmaku.Emby, fmt.Sprintf("emby api test failed: %s", err.Error()))
+	var result map[string]any
+	if err := c.doEmbyGet(ctx, api, &result); err != nil {
+		return fmt.Errorf("emby api test failed: %w", err)
 	}
 	return nil
 }
 
-func (c client) ServerInit() error {
-	return nil
-}
-
-func (c client) Year(name string, seasonId string) (year int, err error) {
+func (c *Client) Year(ctx context.Context, name, seasonID string) (int, error) {
 	types := Movie
-	if seasonId != "" {
+	if seasonID != "" {
 		types = Series
 	}
 	params := url.Values{
@@ -72,48 +66,50 @@ func (c client) Year(name string, seasonId string) (year int, err error) {
 	api := fmt.Sprintf("%s/emby/Users/%s/Items?%s", c.url, c.user, params.Encode())
 
 	var result SearchResult
-	if err = c.doEmbyGet(api, &result); err != nil {
-		return
+	if err := c.doEmbyGet(ctx, api, &result); err != nil {
+		return 0, err
 	}
 	if len(result.Items) < 1 {
-		return
+		return 0, nil
 	}
 	if len(result.Items) > 1 {
-		utils.WarnLog(danmaku.Emby, fmt.Sprintf("[%s] match more than 1 media", name))
+		utils.WarnLog(string(danmaku.Emby), "match more than 1 media", "name", name)
 	}
 	item := result.Items[0]
 	switch item.Type {
 	case Movie:
-		year = item.ProductionYear
+		return item.ProductionYear, nil
 	case Series:
-		year = item.ProductionYear
-		if season, e := c.GetSeasons(item.Id, false); e == nil {
+		year := item.ProductionYear
+		if season, err := c.GetSeasons(ctx, item.ID, false); err == nil {
 			for _, s := range season.Items {
-				if strconv.FormatInt(int64(s.IndexNumber), 10) == seasonId {
+				if strconv.FormatInt(int64(s.IndexNumber), 10) == seasonID {
 					year = s.ProductionYear
 					break
 				}
 			}
 		}
+		return year, nil
+	default:
+		return 0, nil
 	}
-	return
 }
 
-func (c client) Episodes(id string) ([]*danmaku.MediaEpisode, error) {
-	season, e := c.GetSeasons(id, true)
-	if e != nil {
-		return nil, e
+func (c *Client) Episodes(ctx context.Context, id string) ([]*danmaku.MediaEpisode, error) {
+	season, err := c.GetSeasons(ctx, id, true)
+	if err != nil {
+		return nil, err
 	}
-	var result = make([]*danmaku.MediaEpisode, 0, len(season.Items))
+	result := make([]*danmaku.MediaEpisode, 0, len(season.Items))
 	for _, ep := range season.Items {
 		if ep.ParentIndexNumber == nil {
 			continue
 		}
 		result = append(result, &danmaku.MediaEpisode{
 			Title:     ep.SeriesName,
-			EpisodeId: strconv.FormatInt(int64(ep.IndexNumber), 10),
-			Id:        ep.Id,
-			SeasonId:  *ep.ParentIndexNumber,
+			EpisodeID: strconv.FormatInt(int64(ep.IndexNumber), 10),
+			ID:        ep.ID,
+			SeasonID:  *ep.ParentIndexNumber,
 		})
 	}
 
@@ -127,7 +123,7 @@ type SearchResult struct {
 
 type Item struct {
 	Name string `json:"Name"`
-	Id   string `json:"Id"`
+	ID   string `json:"Id"`
 	// Continuing/Ended
 	Status string `json:"Status"`
 	// Season/Series/Movie
@@ -147,9 +143,11 @@ const (
 	Series = "Series"
 )
 
-func (c client) doEmbyGet(api string, v any) error {
-
-	req, _ := http.NewRequest(http.MethodGet, api, nil)
+func (c *Client) doEmbyGet(ctx context.Context, api string, v any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
+	if err != nil {
+		return err
+	}
 	req.Header.Set("X-Emby-Token", c.token)
 	req.Header.Set("X-Emby-Client", "danmaku-tool")
 	req.Header.Set("X-Emby-Device-Name", "danmaku-tool")
@@ -158,27 +156,27 @@ func (c client) doEmbyGet(api string, v any) error {
 	if err != nil {
 		return err
 	}
-	defer utils.SafeClose(resp.Body)
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("emby failed: %s, %s", api, resp.Status)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil {
-		return err
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
+
+	if err := utils.DecodeOKResp(resp, v); err != nil {
+		return fmt.Errorf("emby failed: %s: %w", api, err)
 	}
 	return nil
 }
 
-func (c client) GetSeasons(id string, recursive bool) (*SearchResult, error) {
-	embyConfig := config.GetConfig().Emby
+func (c *Client) GetSeasons(ctx context.Context, id string, recursive bool) (*SearchResult, error) {
 	params := url.Values{
 		// 季节也有年份信息，一定要带上查询
 		"Fields":    {"ProductionYear", "Status", "EndDate", "BasicSyncInfo"},
-		"UserId":    {embyConfig.User},
+		"UserId":    {c.user},
 		"Recursive": {strconv.FormatBool(recursive)},
 	}
 
-	api := fmt.Sprintf("%s/emby/Shows/%s/Seasons?%s", embyConfig.Url, id, params.Encode())
+	api := fmt.Sprintf("%s/emby/Shows/%s/Seasons?%s", c.url, id, params.Encode())
 
 	var result SearchResult
-	return &result, c.doEmbyGet(api, &result)
+	return &result, c.doEmbyGet(ctx, api, &result)
 }

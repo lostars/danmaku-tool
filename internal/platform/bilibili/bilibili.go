@@ -2,45 +2,69 @@ package bilibili
 
 import (
 	"compress/gzip"
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
-	"encoding/json"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/go-co-op/gocron/v2"
 	"google.golang.org/protobuf/proto"
+
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
 
-type client struct {
-	danmaku.PlatformClient
-
-	// 接口签名token信息
-	subKey, imgKey string
+type wbiKeys struct {
+	imgKey string
+	subKey string
 }
 
-func (c *client) CheckEm() bool {
+type Client struct {
+	danmaku.PlatformClient
+	manager *danmaku.Manager
+	// 接口签名token信息，通过原子指针保证并发读写安全
+	keys atomic.Pointer[wbiKeys]
+}
+
+func init() {
+	danmaku.RegisterPlatformFactory(danmaku.Bilibili, newClient)
+}
+
+func newClient(ctx context.Context, m *danmaku.Manager) (danmaku.Scraper, error) {
+	c := &Client{manager: m}
+	if ok := danmaku.InitPlatformClient(&c.PlatformClient, m.Config(), danmaku.Bilibili); !ok {
+		return nil, nil
+	}
+	// 启动期拉取 WBI Key 失败不应阻断平台及定时刷新任务注册（非搜索接口不依赖 WBI，定时任务可自愈）
+	if err := c.setToken(ctx); err != nil {
+		utils.ErrorLog(string(danmaku.Bilibili), "initial wbi token fetch failed", "error", err)
+	}
+	return c, nil
+}
+
+func (c *Client) CheckEm() bool {
 	return true
 }
 
-func (c *client) Media(id string) (*danmaku.Media, error) {
-	series, err := c.baseInfo("", id)
+func (c *Client) Media(ctx context.Context, id string) (*danmaku.Media, error) {
+	series, err := c.baseInfo(ctx, "", id)
 	if err != nil {
 		return nil, err
 	}
 
-	var eps = make([]*danmaku.MediaEpisode, 0, len(series.Result.Episodes))
+	eps := make([]*danmaku.MediaEpisode, 0, len(series.Result.Episodes))
 	for _, ep := range series.Result.Episodes {
 		if danmaku.InvalidEpTitle(ep.ShowTitle) {
 			continue
 		}
 		eps = append(eps, &danmaku.MediaEpisode{
-			Id:        strconv.FormatInt(ep.EPId, 10),
-			EpisodeId: ep.Title,
+			ID:        strconv.FormatInt(ep.EPID, 10),
+			EpisodeID: ep.Title,
 			Title:     ep.ShowTitle,
 		})
 	}
@@ -48,7 +72,7 @@ func (c *client) Media(id string) (*danmaku.Media, error) {
 	typeStr := strconv.FormatInt(int64(series.Result.Type), 10)
 	result := &danmaku.Media{
 		Episodes:     eps,
-		Id:           strconv.FormatInt(series.Result.SeasonId, 10),
+		ID:           strconv.FormatInt(series.Result.SeasonID, 10),
 		Title:        series.Result.Title,
 		Desc:         series.Result.Title,
 		Cover:        series.Result.Cover,
@@ -60,42 +84,29 @@ func (c *client) Media(id string) (*danmaku.Media, error) {
 	return result, nil
 }
 
-func (c *client) Init() error {
-	if ok := danmaku.InitPlatformClient(&c.PlatformClient, danmaku.Bilibili); !ok {
-		return nil
-	}
-	if err := c.setToken(); err != nil {
-		return err
-	}
-	danmaku.RegisterScraper(c)
-	return nil
-}
-
-func init() {
-	danmaku.Register(&client{})
-}
-
-func (c *client) CreateJob(scheduler gocron.Scheduler) error {
+func (c *Client) CreateJob(scheduler gocron.Scheduler) error {
 	if c.Disabled {
 		return nil
 	}
-	cron := gocron.CronJob(fmt.Sprintf("TZ=%s 1 1 * * *", config.GetConfig().Timezone), false)
+	cron := gocron.CronJob(fmt.Sprintf("TZ=%s 1 1 * * *", c.manager.Config().Timezone), false)
 	_, err := scheduler.NewJob(cron, gocron.NewTask(func() {
-		if err := c.setToken(); err != nil {
-			utils.ErrorLog(danmaku.Bilibili, fmt.Sprintf("refresh token error: %s", err.Error()))
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := c.setToken(ctx); err != nil {
+			utils.ErrorLog(string(danmaku.Bilibili), "refresh token error", "error", err)
 		} else {
-			utils.InfoLog(danmaku.Bilibili, "refresh token done")
+			utils.InfoLog(string(danmaku.Bilibili), "refresh token done")
 		}
 	}))
 	return err
 }
 
-func (c *client) Platform() danmaku.Platform {
+func (c *Client) Platform() danmaku.Platform {
 	return danmaku.Bilibili
 }
 
-func (c *client) searchByType(searchType string, keyword string) (*SearchResult, error) {
-	api := "https://api.bilibili.com/x/web-interface/wbi/search/type?"
+func (c *Client) searchByType(ctx context.Context, searchType, keyword string) (*SearchResult, error) {
+	const api = "https://api.bilibili.com/x/web-interface/wbi/search/type?"
 	params := url.Values{
 		"search_type": {searchType},
 		"page":        {"1"},
@@ -108,7 +119,7 @@ func (c *client) searchByType(searchType string, keyword string) (*SearchResult,
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(http.MethodGet, api+params.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api+params.Encode(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -118,10 +129,13 @@ func (c *client) searchByType(searchType string, keyword string) (*SearchResult,
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var result SearchResult
-	err = utils.SafeDecodeOkResp(resp, &result)
-	if err != nil {
+	if err := utils.DecodeOKResp(resp, &result); err != nil {
 		return nil, err
 	}
 	if result.Code != 0 {
@@ -131,17 +145,17 @@ func (c *client) searchByType(searchType string, keyword string) (*SearchResult,
 	return &result, nil
 }
 
-func (c *client) baseInfo(epId string, ssId string) (*SeriesInfo, error) {
+func (c *Client) baseInfo(ctx context.Context, epID, ssID string) (*SeriesInfo, error) {
 	params := url.Values{}
-	if epId != "" {
-		params.Add("ep_id", epId)
+	if epID != "" {
+		params.Add("ep_id", epID)
 	}
-	if ssId != "" {
-		params.Add("season_id", ssId)
+	if ssID != "" {
+		params.Add("season_id", ssID)
 	}
 
 	api := "https://api.bilibili.com/pgc/view/web/season?" + params.Encode()
-	req, err := http.NewRequest(http.MethodGet, api, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -149,10 +163,13 @@ func (c *client) baseInfo(epId string, ssId string) (*SeriesInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var series SeriesInfo
-	err = utils.SafeDecodeOkResp(resp, &series)
-	if err != nil {
+	if err := utils.DecodeOKResp(resp, &series); err != nil {
 		return nil, err
 	}
 	if series.Code != 0 {
@@ -161,7 +178,7 @@ func (c *client) baseInfo(epId string, ssId string) (*SeriesInfo, error) {
 	return &series, nil
 }
 
-func (c *client) scrape(oid, pid, segmentIndex int64) ([]*DanmakuElem, error) {
+func (c *Client) scrape(ctx context.Context, oid, pid, segmentIndex int64) ([]*DanmakuElem, error) {
 	params := url.Values{
 		"type":          {"1"},
 		"oid":           {strconv.FormatInt(oid, 10)},
@@ -170,7 +187,7 @@ func (c *client) scrape(oid, pid, segmentIndex int64) ([]*DanmakuElem, error) {
 	}
 	api := "https://api.bilibili.com/x/v2/dm/web/seg.so?" + params.Encode()
 
-	req, err := http.NewRequest(http.MethodGet, api, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -182,20 +199,24 @@ func (c *client) scrape(oid, pid, segmentIndex int64) ([]*DanmakuElem, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer utils.SafeClose(resp.Body)
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("scrape segment status: %s", resp.Status)
 	}
 
 	// 没有权限会返回json 400错误，但是status=200
-	var contentType = resp.Header.Get("Content-Type")
-	if contentType != "application/octet-stream" {
-		if contentType == "application/json" {
-			var raw = json.RawMessage{}
-			if err = json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-				return nil, fmt.Errorf("%s", raw)
+	contentType := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(contentType, "application/octet-stream") {
+		if strings.HasPrefix(contentType, "application/json") {
+			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if readErr != nil {
+				return nil, fmt.Errorf("read error response: %w", readErr)
 			}
+			return nil, fmt.Errorf("bilibili segment error: %s", string(raw))
 		}
 		return nil, fmt.Errorf("unknown content-type: %s", contentType)
 	}
@@ -205,12 +226,13 @@ func (c *client) scrape(oid, pid, segmentIndex int64) ([]*DanmakuElem, error) {
 		return nil, err
 	}
 	defer utils.SafeClose(gzipReader)
-	reply := &DmSegMobileReply{}
-	jsonBytes, err := io.ReadAll(gzipReader)
+
+	rawBytes, err := io.ReadAll(gzipReader)
 	if err != nil {
 		return nil, err
 	}
-	if err := proto.Unmarshal(jsonBytes, reply); err != nil {
+	reply := &DmSegMobileReply{}
+	if err := proto.Unmarshal(rawBytes, reply); err != nil {
 		return nil, err
 	}
 	return reply.GetElems(), nil

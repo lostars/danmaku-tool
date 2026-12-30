@@ -2,21 +2,24 @@ package bilibili
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"time"
+
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
 
-func (c *client) setToken() error {
-	keyUrl := "https://api.bilibili.com/x/web-interface/nav"
-	req, err := http.NewRequest(http.MethodGet, keyUrl, nil)
+func (c *Client) setToken(ctx context.Context) error {
+	const keyURL = "https://api.bilibili.com/x/web-interface/nav"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, keyURL, nil)
 	if err != nil {
 		return err
 	}
@@ -25,26 +28,31 @@ func (c *client) setToken() error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var nav navInfo
-	err = utils.SafeDecodeOkResp(resp, &nav)
-	if err != nil {
+	if err := utils.DecodeOKResp(resp, &nav); err != nil {
 		return err
 	}
 	if nav.Code != 0 {
 		if nav.Code == -101 {
-			utils.WarnLog(danmaku.Bilibili, "bilibili not login, less danmaku displayed")
+			utils.WarnLog(string(danmaku.Bilibili), "bilibili not login, less danmaku displayed")
 		} else {
 			return fmt.Errorf("[%s] get nav fail: %v %s", danmaku.Bilibili, nav.Code, nav.Message)
 		}
 	}
-	matchImg := tokenRegex.FindStringSubmatch(nav.Data.WbiImg.ImgUrl)
-	matchSub := tokenRegex.FindStringSubmatch(nav.Data.WbiImg.SubUrl)
+	matchImg := tokenRegex.FindStringSubmatch(nav.Data.WbiImg.ImgURL)
+	matchSub := tokenRegex.FindStringSubmatch(nav.Data.WbiImg.SubURL)
 	if len(matchImg) <= 1 || len(matchSub) <= 1 {
-		return fmt.Errorf("wrong img url token %s", nav.Data.WbiImg.ImgUrl)
+		return fmt.Errorf("wrong img url token %s", nav.Data.WbiImg.ImgURL)
 	}
-	c.imgKey = matchImg[1]
-	c.subKey = matchSub[1]
+	c.keys.Store(&wbiKeys{
+		imgKey: matchImg[1],
+		subKey: matchSub[1],
+	})
 
 	return nil
 }
@@ -56,18 +64,27 @@ type navInfo struct {
 	Message string `json:"message"`
 	Data    struct {
 		WbiImg struct {
-			ImgUrl string `json:"img_url"`
-			SubUrl string `json:"sub_url"`
+			ImgURL string `json:"img_url"`
+			SubURL string `json:"sub_url"`
 		} `json:"wbi_img"`
 	} `json:"data"`
 }
 
-func (c *client) sign(values url.Values) (url.Values, error) {
-	values = removeUnwantedChars(values, '!', '\'', '(', ')', '*')
+func (c *Client) sign(values url.Values) (url.Values, error) {
+	keys := c.keys.Load()
+	if keys == nil || len(keys.imgKey)+len(keys.subKey) < 64 {
+		return nil, errors.New("bilibili wbi keys not initialized")
+	}
+
+	var err error
+	values, err = removeUnwantedChars(values, '!', '\'', '(', ')', '*')
+	if err != nil {
+		return nil, err
+	}
 	values.Set("wts", strconv.FormatInt(time.Now().Unix(), 10))
 
 	var mixin [32]byte
-	wbi := c.imgKey + c.subKey
+	wbi := keys.imgKey + keys.subKey
 	for i := range mixin {
 		mixin[i] = wbi[mixinKeyEncTab[i]]
 	}
@@ -88,14 +105,14 @@ var mixinKeyEncTab = [...]int{
 	57, 62, 11, 36, 20, 34, 44, 52,
 }
 
-func removeUnwantedChars(v url.Values, chars ...byte) url.Values {
+func removeUnwantedChars(v url.Values, chars ...byte) (url.Values, error) {
 	b := []byte(v.Encode())
 	for _, c := range chars {
 		b = bytes.ReplaceAll(b, []byte{c}, nil)
 	}
 	s, err := url.ParseQuery(string(b))
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-	return s
+	return s, nil
 }

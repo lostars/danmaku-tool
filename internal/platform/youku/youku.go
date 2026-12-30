@@ -1,70 +1,83 @@
 package youku
 
 import (
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
+
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
 
-type client struct {
-	danmaku.PlatformClient
-	token, tokenEnc, cna string
-	// 用于解析301请求 Location
-	redirectHttpClient *http.Client
+type authTokens struct {
+	token    string
+	tokenEnc string
+	cna      string
 }
 
-func (c *client) CheckEm() bool {
-	return false
+type Client struct {
+	danmaku.PlatformClient
+	manager *danmaku.Manager
+	tokens  atomic.Pointer[authTokens]
+	// 用于解析301请求 Location
+	redirectHTTPClient *http.Client
 }
 
 func init() {
-	danmaku.Register(&client{})
+	danmaku.RegisterPlatformFactory(danmaku.Youku, newClient)
 }
 
-func (c *client) Init() error {
-	if ok := danmaku.InitPlatformClient(&c.PlatformClient, danmaku.Youku); !ok {
-		return nil
+func newClient(ctx context.Context, m *danmaku.Manager) (danmaku.Scraper, error) {
+	c := &Client{manager: m}
+	if ok := danmaku.InitPlatformClient(&c.PlatformClient, m.Config(), danmaku.Youku); !ok {
+		return nil, nil
 	}
-	c.redirectHttpClient = &http.Client{
-		Timeout: time.Second * 10,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+	c.redirectHTTPClient = &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: c.HTTPClient.Transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	if err := c.refreshToken(); err != nil {
-		return err
+	// 启动期拉取 Token 失败不应阻断平台及定时刷新任务注册，确保定时任务可自动恢复
+	if err := c.refreshToken(ctx); err != nil {
+		utils.ErrorLog(string(danmaku.Youku), "initial token fetch failed", "error", err)
 	}
-	danmaku.RegisterScraper(c)
-	return nil
+	return c, nil
 }
 
-func (c *client) CreateJob(scheduler gocron.Scheduler) error {
+func (c *Client) CheckEm() bool {
+	return false
+}
+
+func (c *Client) CreateJob(scheduler gocron.Scheduler) error {
 	if c.Disabled {
 		return nil
 	}
-	cron := gocron.CronJob(fmt.Sprintf("TZ=%s 0 */%d * * *", config.GetConfig().Timezone, tokenExpireInHours), false)
+	cron := gocron.CronJob(fmt.Sprintf("TZ=%s 0 */%d * * *", c.manager.Config().Timezone, tokenExpireInHours), false)
 	_, err := scheduler.NewJob(cron, gocron.NewTask(func() {
-		if err := c.refreshToken(); err != nil {
-			utils.ErrorLog(danmaku.Youku, fmt.Sprintf("refresh token error: %s", err.Error()))
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := c.refreshToken(ctx); err != nil {
+			utils.ErrorLog(string(danmaku.Youku), "refresh token error", "error", err)
 		} else {
-			utils.InfoLog(danmaku.Youku, "refresh token done")
+			utils.InfoLog(string(danmaku.Youku), "refresh token done")
 		}
 	}))
 	return err
 }
 
-func (c *client) Platform() danmaku.Platform {
+func (c *Client) Platform() danmaku.Platform {
 	return danmaku.Youku
 }
 
@@ -75,9 +88,9 @@ func (c *client) Platform() danmaku.Platform {
 	show_id则是从视频页面 window.__PAGE_CONF__ 获取，是一个json结构
 */
 
-func (c *client) videoInfo(vid string) (*VideoInfoFromHtml, *ShowInfoFromHtml, error) {
-	videoUrl := fmt.Sprintf("https://v.youku.com/v_show/id_%s.html", vid)
-	req, err := http.NewRequest(http.MethodGet, videoUrl, nil)
+func (c *Client) videoInfo(ctx context.Context, vid string) (*VideoInfoFromHTML, *ShowInfoFromHTML, error) {
+	videoURL := fmt.Sprintf("https://v.youku.com/v_show/id_%s.html", vid)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, videoURL, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -85,7 +98,10 @@ func (c *client) videoInfo(vid string) (*VideoInfoFromHtml, *ShowInfoFromHtml, e
 	if err != nil {
 		return nil, nil, err
 	}
-	defer utils.SafeClose(resp.Body)
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -98,9 +114,8 @@ func (c *client) videoInfo(vid string) (*VideoInfoFromHtml, *ShowInfoFromHtml, e
 	if len(showMatches) < 2 {
 		return nil, nil, fmt.Errorf("%s match show info json fail from html", vid)
 	}
-	var showInfo ShowInfoFromHtml
-	err = json.Unmarshal([]byte(showMatches[1]), &showInfo)
-	if err != nil {
+	var showInfo ShowInfoFromHTML
+	if err := json.Unmarshal([]byte(showMatches[1]), &showInfo); err != nil {
 		return nil, nil, err
 	}
 
@@ -109,59 +124,24 @@ func (c *client) videoInfo(vid string) (*VideoInfoFromHtml, *ShowInfoFromHtml, e
 	if len(matches) < 2 {
 		return nil, nil, fmt.Errorf("%s match json fail from html", vid)
 	}
-	//fmt.Println(matches[1])
-	var info VideoInfoFromHtml
-	err = json.Unmarshal([]byte(matches[1]), &info)
-	if err != nil {
+	var info VideoInfoFromHTML
+	if err := json.Unmarshal([]byte(matches[1]), &info); err != nil {
 		return nil, nil, err
 	}
 
 	return &info, &showInfo, nil
 }
 
-func (c *client) scrapeDanmaku(vid string, segmentsLen int) []*danmaku.StandardDanmaku {
-
-	tasks := make(chan task, c.MaxWorker)
-	ch := make(chan []*danmaku.StandardDanmaku, c.MaxWorker)
-	var wg sync.WaitGroup
-	for w := 0; w < c.MaxWorker; w++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			for t := range tasks {
-				data, e := c.scrape(t.vid, t.segment)
-				if e != nil {
-					utils.ErrorLog(danmaku.Youku, fmt.Sprintf("%s scrape segment %d error: %s", t.vid, t.segment, e.Error()))
-					continue
-				}
-				if len(data) <= 0 {
-					continue
-				}
-				ch <- data
-			}
-		}(w)
+func (c *Client) scrapeDanmaku(ctx context.Context, vid string, segmentsLen int) []*danmaku.StandardDanmaku {
+	items := make([]task, 0, segmentsLen)
+	for i := 1; i <= segmentsLen; i++ {
+		items = append(items, task{vid: vid, segment: i})
 	}
-
-	go func() {
-		for i := 1; i <= segmentsLen; i++ {
-			tasks <- task{
-				vid:     vid,
-				segment: i,
-			}
-		}
-		close(tasks)
-	}()
-
-	go func() {
-		wg.Wait()
-		close(ch)
-	}()
-	var result = make([]*danmaku.StandardDanmaku, 0, 50000)
-	for d := range ch {
-		result = append(result, d...)
-	}
-
-	return result
+	return danmaku.FetchSegments(ctx, c.MaxWorker, items, func(ctx context.Context, t task) ([]*danmaku.StandardDanmaku, error) {
+		return c.scrape(ctx, t.vid, t.segment)
+	}, func(t task, err error) {
+		utils.ErrorLog(string(danmaku.Youku), "scrape segment error", "vid", t.vid, "segment", t.segment, "error", err)
+	})
 }
 
 type task struct {
@@ -169,13 +149,12 @@ type task struct {
 	segment int
 }
 
-func (c *client) scrape(vid string, segment int) ([]*danmaku.StandardDanmaku, error) {
-
-	params := map[string]interface{}{
+func (c *Client) scrape(ctx context.Context, vid string, segment int) ([]*danmaku.StandardDanmaku, error) {
+	params := map[string]any{
 		"vid": vid,
 		"mat": segment,
 	}
-	query, data, err := c.sign(params, danmakuList)
+	query, data, tk, err := c.sign(params, danmakuList)
 	if err != nil {
 		return nil, err
 	}
@@ -185,29 +164,34 @@ func (c *client) scrape(vid string, segment int) ([]*danmaku.StandardDanmaku, er
 	formData.Set("data", data)
 	reqBody := formData.Encode()
 
-	req, _ := http.NewRequest(http.MethodPost, fullURL, strings.NewReader(reqBody))
-	c.setReq(req)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, strings.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	c.setReq(req, tk)
 
 	resp, err := c.DoReq(req)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var apiResult APIResult
-	err = utils.SafeDecodeOkResp(resp, &apiResult)
-	if err != nil {
+	if err := utils.DecodeOKResp(resp, &apiResult); err != nil {
 		return nil, err
 	}
 	if !apiResult.success() {
-		return nil, fmt.Errorf("%s", strings.Join(apiResult.Ret, "|"))
+		return nil, errors.New(strings.Join(apiResult.Ret, "|"))
 	}
 	var danmakuResult DanmakuResult
-	err = json.Unmarshal([]byte(apiResult.Data.Result), &danmakuResult)
-	if err != nil {
+	if err := json.Unmarshal([]byte(apiResult.Data.Result), &danmakuResult); err != nil {
 		return nil, err
 	}
 
-	var result = make([]*danmaku.StandardDanmaku, 0, len(danmakuResult.Data.Result))
+	result := make([]*danmaku.StandardDanmaku, 0, len(danmakuResult.Data.Result))
 	for _, d := range danmakuResult.Data.Result {
 		standard := &danmaku.StandardDanmaku{
 			Content:     d.Content,
@@ -217,15 +201,16 @@ func (c *client) scrape(vid string, segment int) ([]*danmaku.StandardDanmaku, er
 			Color:       danmaku.WhiteColor,
 			FontSize:    25,
 		}
-		var property DanmakuPropertyResult
-		err = json.Unmarshal([]byte(d.Property), &property)
-		if err == nil {
-			standard.Color = property.Color
-			switch property.Pos {
-			case 1:
-				standard.Mode = danmaku.TopMode
-			case 2:
-				standard.Mode = danmaku.BottomMode
+		if d.Property != "" {
+			var property DanmakuPropertyResult
+			if json.Unmarshal([]byte(d.Property), &property) == nil {
+				standard.Color = property.Color
+				switch property.Pos {
+				case 1:
+					standard.Mode = danmaku.TopMode
+				case 2:
+					standard.Mode = danmaku.BottomMode
+				}
 			}
 		}
 		result = append(result, standard)
@@ -234,36 +219,44 @@ func (c *client) scrape(vid string, segment int) ([]*danmaku.StandardDanmaku, er
 	return result, nil
 }
 
-func (c *client) getVID(showId string) string {
-	//	https://v.youku.com/video?s=ecba3364afbe46aaa122 会 302 到视频地址
-	req, _ := http.NewRequest(http.MethodGet, "https://v.youku.com/video?s="+showId, nil)
-	resp, err := c.redirectHttpClient.Do(req)
+func (c *Client) getVID(ctx context.Context, showID string) string {
+	// https://v.youku.com/video?s=ecba3364afbe46aaa122 会 302 到视频地址
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://v.youku.com/video?s="+showID, nil)
 	if err != nil {
-		utils.ErrorLog(danmaku.Youku, fmt.Sprintf("get vid req fail: %s", err.Error()))
+		utils.ErrorLog(string(danmaku.Youku), "build get vid req fail", "error", err)
 		return ""
 	}
-	defer utils.SafeClose(resp.Body)
+	resp, err := c.redirectHTTPClient.Do(req)
+	if err != nil {
+		utils.ErrorLog(string(danmaku.Youku), "get vid req fail", "error", err)
+		return ""
+	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
+
 	location := resp.Header.Get("Location")
 	// /v_show/id_XNjM2OTM4MjY0NA==.html?s=ecba3364afbe46aaa122
 	matches := matchVIDRegex.FindStringSubmatch(location)
 	if len(matches) > 1 {
 		return matches[1]
 	}
-	utils.ErrorLog(danmaku.Youku, fmt.Sprintf("get vid match fail: %s", location))
+	utils.ErrorLog(string(danmaku.Youku), "get vid match fail", "location", location)
 	return ""
 }
 
-func (c *client) Media(showId string) (*danmaku.Media, error) {
-	vid := c.getVID(showId)
+func (c *Client) Media(ctx context.Context, showID string) (*danmaku.Media, error) {
+	vid := c.getVID(ctx, showID)
 	if vid == "" {
-		return nil, fmt.Errorf("%s show get vid fail", showId)
+		return nil, fmt.Errorf("%s show get vid fail", showID)
 	}
-	baseInfo, showInfo, err := c.videoInfo(vid)
+	baseInfo, showInfo, err := c.videoInfo(ctx, vid)
 	if err != nil {
-		return nil, fmt.Errorf("%s show get video info fail", showId)
+		return nil, fmt.Errorf("%s show get video info fail: %w", showID, err)
 	}
 
-	var eps = make([]*danmaku.MediaEpisode, 0, 200)
+	eps := make([]*danmaku.MediaEpisode, 0, 64)
 moduleLoop:
 	for _, module := range showInfo.ModuleList {
 		if module.Type != 10001 {
@@ -288,8 +281,8 @@ moduleLoop:
 				}
 				eps = append(eps, &danmaku.MediaEpisode{
 					Title:     ep.Title,
-					EpisodeId: strconv.FormatInt(int64(ep.StageIndex), 10),
-					Id:        ep.ActionValue,
+					EpisodeID: strconv.FormatInt(int64(ep.StageIndex), 10),
+					ID:        ep.ActionValue,
 				})
 			}
 
@@ -298,7 +291,7 @@ moduleLoop:
 	}
 
 	media := &danmaku.Media{
-		Id:    baseInfo.ShowId,
+		ID:    baseInfo.ShowID,
 		Title: baseInfo.ShowName,
 		// 从html返回的json中cateId 和 接口返回的 cateId 不一致 这里暂时不返回
 		InternalType: "",

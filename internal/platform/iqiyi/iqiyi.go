@@ -1,42 +1,44 @@
 package iqiyi
 
 import (
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/andybalholm/brotli"
 	"google.golang.org/protobuf/proto"
+
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
 
-type client struct {
+type Client struct {
 	danmaku.PlatformClient
-}
-
-func (c *client) CheckEm() bool {
-	return false
+	manager *danmaku.Manager
 }
 
 func init() {
-	danmaku.Register(&client{})
+	danmaku.RegisterPlatformFactory(danmaku.Iqiyi, newClient)
 }
 
-func (c *client) Init() error {
-	if ok := danmaku.InitPlatformClient(&c.PlatformClient, danmaku.Iqiyi); !ok {
-		return nil
+func newClient(_ context.Context, m *danmaku.Manager) (danmaku.Scraper, error) {
+	c := &Client{manager: m}
+	if ok := danmaku.InitPlatformClient(&c.PlatformClient, m.Config(), danmaku.Iqiyi); !ok {
+		return nil, nil
 	}
-	danmaku.RegisterScraper(c)
-	return nil
+	return c, nil
 }
 
-func (c *client) Platform() danmaku.Platform {
+func (c *Client) CheckEm() bool {
+	return false
+}
+
+func (c *Client) Platform() danmaku.Platform {
 	return danmaku.Iqiyi
 }
 
@@ -49,22 +51,27 @@ func (c *client) Platform() danmaku.Platform {
 	同时保存弹幕文件使用的是数字id
 */
 
-func (c *client) videoBaseInfo(tvId int64) (*VideoBaseInfoResult, error) {
+func (c *Client) videoBaseInfo(ctx context.Context, tvID int64) (*VideoBaseInfoResult, error) {
 	// https://cmts.iqiyi.com/bullet/11/00/103411100_60_1_d5a87c30.br
 	// https://pcw-api.iqiyi.com/video/video/baseinfo/103411100 视频信息
-
-	baseInfoAPI := "https://pcw-api.iqiyi.com/video/video/baseinfo/" + strconv.FormatInt(tvId, 10)
-	req, _ := http.NewRequest(http.MethodGet, baseInfoAPI, nil)
+	baseInfoAPI := "https://pcw-api.iqiyi.com/video/video/baseinfo/" + strconv.FormatInt(tvID, 10)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseInfoAPI, nil)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := c.DoReq(req)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var baseInfo VideoBaseInfoResult
-	e := utils.SafeDecodeOkResp(resp, &baseInfo)
-	if e != nil {
-		utils.ErrorLog(danmaku.Iqiyi, e.Error())
-		return nil, e
+	if err = utils.DecodeOKResp(resp, &baseInfo); err != nil {
+		utils.ErrorLog(string(danmaku.Iqiyi), err.Error())
+		return nil, err
 	}
 	if !baseInfo.success() {
 		return nil, fmt.Errorf("base info fail code: %s", baseInfo.Code)
@@ -72,65 +79,39 @@ func (c *client) videoBaseInfo(tvId int64) (*VideoBaseInfoResult, error) {
 	return &baseInfo, nil
 }
 
-func (c *client) scrapeDanmaku(baseInfo *VideoBaseInfoResult, tvId int64) []*danmaku.StandardDanmaku {
-
+func (c *Client) scrapeDanmaku(ctx context.Context, baseInfo *VideoBaseInfoResult, tvID int64) []*danmaku.StandardDanmaku {
 	duration := baseInfo.Data.DurationSec
 	segmentsLen := duration/segmentInterval + 1
 
-	tasks := make(chan task, c.MaxWorker)
-	ch := make(chan []*danmaku.StandardDanmaku, c.MaxWorker)
-	var wg sync.WaitGroup
-	for w := 0; w < c.MaxWorker; w++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			for t := range tasks {
-				data, err := c.scrape(t.tvId, t.segment)
-				if err != nil {
-					utils.ErrorLog(danmaku.Iqiyi, fmt.Sprintf("%d scrape segment %d error: %s", tvId, t.segment, err.Error()))
-					continue
-				}
-				if len(data) <= 0 {
-					continue
-				}
-				ch <- data
-			}
-		}(w)
+	items := make([]task, 0, segmentsLen)
+	for i := 1; i <= segmentsLen; i++ {
+		items = append(items, task{tvID: baseInfo.Data.TVID, segment: i})
 	}
-
-	go func() {
-		for i := 1; i <= segmentsLen; i++ {
-			tasks <- task{
-				tvId:    baseInfo.Data.TVId,
-				segment: i,
-			}
-		}
-		close(tasks)
-	}()
-	go func() {
-		wg.Wait()
-		close(ch)
-	}()
-	var result = make([]*danmaku.StandardDanmaku, 0, 50000)
-	for m := range ch {
-		result = append(result, m...)
-	}
-
-	return result
+	return danmaku.FetchSegments(ctx, c.MaxWorker, items, func(ctx context.Context, t task) ([]*danmaku.StandardDanmaku, error) {
+		return c.scrape(ctx, t.tvID, t.segment)
+	}, func(t task, err error) {
+		utils.ErrorLog(string(danmaku.Iqiyi), "scrape segment error", "tvId", tvID, "segment", t.segment, "error", err)
+	})
 }
 
 type task struct {
-	tvId    int64
+	tvID    int64
 	segment int
 }
 
-func (c *client) scrape(tvId int64, segment int) ([]*danmaku.StandardDanmaku, error) {
-	req, _ := http.NewRequest(http.MethodGet, buildSegmentUrl(tvId, segment), nil)
+func (c *Client) scrape(ctx context.Context, tvID int64, segment int) ([]*danmaku.StandardDanmaku, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, buildSegmentURL(tvID, segment), nil)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := c.DoReq(req)
 	if err != nil {
 		return nil, err
 	}
-	defer utils.SafeClose(resp.Body)
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("scrape danmaku error: %s", resp.Status)
 	}
@@ -140,26 +121,22 @@ func (c *client) scrape(tvId int64, segment int) ([]*danmaku.StandardDanmaku, er
 		return nil, err
 	}
 	danmu := &Danmu{}
-	if e := proto.Unmarshal(body, danmu); e != nil {
-		return nil, e
+	if err := proto.Unmarshal(body, danmu); err != nil {
+		return nil, err
 	}
 	if danmu.Code != "A00000" {
-		return nil, fmt.Errorf("tvId: %d scrape fail, segment: %d", tvId, segment)
+		return nil, fmt.Errorf("tvId: %d scrape fail, segment: %d", tvID, segment)
 	}
 
-	var result = make([]*danmaku.StandardDanmaku, 0, len(danmu.Entry))
+	result := make([]*danmaku.StandardDanmaku, 0, len(danmu.Entry)*4)
 	for _, b := range danmu.Entry {
-		if b.BulletInfo == nil {
-			continue
-		}
 		for _, info := range b.BulletInfo {
 			offsetInSeconds, err := strconv.ParseFloat(info.ShowTime, 64)
 			if err != nil {
 				continue
 			}
 			colorValue := danmaku.WhiteColor
-			value, err := strconv.ParseUint(info.Color, 16, 32)
-			if err == nil {
+			if value, err := strconv.ParseUint(info.Color, 16, 32); err == nil {
 				colorValue = int(value)
 			}
 			result = append(result, &danmaku.StandardDanmaku{
@@ -174,31 +151,31 @@ func (c *client) scrape(tvId int64, segment int) ([]*danmaku.StandardDanmaku, er
 	return result, nil
 }
 
-func (c *client) Media(id string) (*danmaku.Media, error) {
+func (c *Client) Media(ctx context.Context, id string) (*danmaku.Media, error) {
 	_, errNumber := strconv.ParseInt(id, 10, 64)
-	tvIdBytes, err := base64.StdEncoding.DecodeString(id)
+	tvIDBytes, err := base64.StdEncoding.DecodeString(id)
 	if errNumber != nil && err == nil {
-		tvId, _ := strconv.ParseInt(string(tvIdBytes), 10, 64)
-		baseInfo, e := c.videoBaseInfo(tvId)
-		if e != nil {
-			return nil, e
+		tvID, _ := strconv.ParseInt(string(tvIDBytes), 10, 64)
+		baseInfo, err := c.videoBaseInfo(ctx, tvID)
+		if err != nil {
+			return nil, err
 		}
 		if !baseInfo.success() {
 			return nil, fmt.Errorf("get base info fail: %s", baseInfo.Code)
 		}
-		typeStr := strconv.FormatInt(int64(baseInfo.Data.ChannelId), 10)
+		typeStr := strconv.FormatInt(int64(baseInfo.Data.ChannelID), 10)
 		media := &danmaku.Media{
-			Id:           id,
+			ID:           id,
 			Title:        baseInfo.Data.Name,
-			Cover:        baseInfo.Data.ImageUrl,
+			Cover:        baseInfo.Data.ImageURL,
 			Platform:     danmaku.Iqiyi,
 			InternalType: typeStr,
 			Desc:         baseInfo.Data.Description,
 			Episodes: []*danmaku.MediaEpisode{
 				{
-					Id:        id,
+					ID:        id,
 					Title:     baseInfo.Data.Name,
-					EpisodeId: "1",
+					EpisodeID: "1",
 				},
 			},
 		}
@@ -222,15 +199,21 @@ func (c *client) Media(id string) (*danmaku.Media, error) {
 	params.Set("sign", c.sign(params))
 
 	api := "https://mesh.if.iqiyi.com/tvg/v2/selector?" + params.Encode()
-	req, _ := http.NewRequest(http.MethodGet, api, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := c.DoReq(req)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var album AlbumInfoResult
-	err = utils.SafeDecodeOkResp(resp, &album)
-	if err != nil {
+	if err := utils.DecodeOKResp(resp, &album); err != nil {
 		return nil, err
 	}
 	if album.StatusCode != 0 {
@@ -240,16 +223,16 @@ func (c *client) Media(id string) (*danmaku.Media, error) {
 		return nil, fmt.Errorf("%s no videos", id)
 	}
 
-	var eps = make([]*danmaku.MediaEpisode, 0, len(album.Data.Videos.FeaturePaged))
+	eps := make([]*danmaku.MediaEpisode, 0, max(album.Data.Videos.FeatureCount, len(album.Data.Videos.FeaturePaged)))
 	var baseInfo *VideoBaseInfoResult
 	for _, epValues := range album.Data.Videos.FeaturePaged {
 		for _, ep := range epValues {
-			epMatches := tvIdRegex.FindStringSubmatch(ep.PlayUrl)
+			epMatches := tvIDRegex.FindStringSubmatch(ep.PlayURL)
 			if len(epMatches) < 2 {
 				continue
 			}
 			// 过滤掉预告
-			if ep.PageUrl == "" {
+			if ep.PageURL == "" {
 				continue
 			}
 			// 过滤花絮
@@ -260,12 +243,12 @@ func (c *client) Media(id string) (*danmaku.Media, error) {
 				continue
 			}
 			if baseInfo == nil {
-				tvId, _ := strconv.ParseInt(epMatches[1], 10, 64)
-				baseInfo, _ = c.videoBaseInfo(tvId)
+				tvID, _ := strconv.ParseInt(epMatches[1], 10, 64)
+				baseInfo, _ = c.videoBaseInfo(ctx, tvID)
 			}
 			eps = append(eps, &danmaku.MediaEpisode{
-				Id:        epMatches[1],
-				EpisodeId: strconv.FormatInt(int64(ep.AlbumOrder), 10),
+				ID:        epMatches[1],
+				EpisodeID: strconv.FormatInt(int64(ep.AlbumOrder), 10),
 				Title:     ep.Title,
 			})
 		}
@@ -275,13 +258,13 @@ func (c *client) Media(id string) (*danmaku.Media, error) {
 		return nil, fmt.Errorf("%s fail to get album info", id)
 	}
 
-	typeStr := strconv.FormatInt(int64(baseInfo.Data.ChannelId), 10)
+	typeStr := strconv.FormatInt(int64(baseInfo.Data.ChannelID), 10)
 	result := &danmaku.Media{
 		Title:        baseInfo.Data.AlbumName,
 		InternalType: typeStr,
-		Id:           id,
+		ID:           id,
 		Desc:         baseInfo.Data.Description,
-		Cover:        baseInfo.Data.AlbumImageUrl,
+		Cover:        baseInfo.Data.AlbumImageURL,
 		Episodes:     eps,
 		Platform:     danmaku.Iqiyi,
 	}

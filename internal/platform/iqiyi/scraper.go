@@ -1,47 +1,56 @@
 package iqiyi
 
 import (
-	"danmaku-tool/internal/config"
-	"danmaku-tool/internal/danmaku"
-	"danmaku-tool/internal/utils"
+	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"strconv"
+
+	"danmaku-tool/internal/danmaku"
+	"danmaku-tool/internal/utils"
 )
 
-func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
+func (c *Client) Match(ctx context.Context, param danmaku.MatchParam) ([]*danmaku.Media, error) {
 	keyword := param.Title
-	api := "https://mesh.if.iqiyi.com/portal/lw/search/homePageV3?"
+	const api = "https://mesh.if.iqiyi.com/portal/lw/search/homePageV3?"
 	params := url.Values{
 		"key":      {keyword},
 		"pageNum":  {"1"},
 		"pageSize": {"25"},
 		"mode":     {"1"},
 	}
-	req, _ := http.NewRequest(http.MethodGet, api+params.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api+params.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Origin", "https://www.iqiyi.com")
 	req.Header.Set("Referer", "https://www.iqiyi.com")
 	resp, err := c.DoReq(req)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 
 	var result SearchResult
-	err = utils.SafeDecodeOkResp(resp, &result)
-	if err != nil {
+	if err := utils.DecodeOKResp(resp, &result); err != nil {
 		return nil, err
 	}
 	if !result.success() {
 		return nil, fmt.Errorf("search error: %d", result.Code)
 	}
-	if len(result.Data.Templates) <= 0 {
+	if len(result.Data.Templates) == 0 {
 		return nil, fmt.Errorf("search empty templates: %s", keyword)
 	}
 
-	var media = make([]*danmaku.Media, 0, len(result.Data.Templates))
+	cfg := c.manager.Config()
+	media := make([]*danmaku.Media, 0, len(result.Data.Templates))
 	for _, t := range result.Data.Templates {
 		if t.Template == 112 {
 			// 112 内容聚合页面 单独处理
@@ -50,41 +59,43 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 				// t.S3 = "专辑列表竖图" 不会返回 siteId
 
 				// 匹配albumId
-				albumMatches := albumRegex.FindStringSubmatch(intent.PlayUrl)
-				mediaId := ""
+				albumMatches := albumRegex.FindStringSubmatch(intent.PlayURL)
+				var mediaID string
 				epCount := int64(0)
 				if len(albumMatches) >= 2 {
-					mediaId = albumMatches[1]
+					mediaID = albumMatches[1]
 					epNumbers := epNumberRegex.FindStringSubmatch(intent.SubscriptContent)
 					if len(epNumbers) > 2 {
 						epCount, _ = strconv.ParseInt(epNumbers[1], 10, 64)
 					} else {
-						utils.ErrorLog(danmaku.Iqiyi, fmt.Sprintf("[%s] not match ep count number", intent.SubscriptContent))
+						utils.ErrorLog(string(danmaku.Iqiyi), "not match ep count number", "subscript", intent.SubscriptContent)
 					}
 				} else {
 					// 默认电影为一集
 					epCount = 1
 					// 如果匹配不到则是电影一类，匹配tvId
-					playUrlMatches := tvIdRegex.FindStringSubmatch(intent.PlayUrl)
-					if len(playUrlMatches) < 2 {
+					playURLMatches := tvIDRegex.FindStringSubmatch(intent.PlayURL)
+					if len(playURLMatches) < 2 {
 						continue
 					}
-					mediaId = base64.StdEncoding.EncodeToString([]byte(playUrlMatches[1]))
+					mediaID = base64.StdEncoding.EncodeToString([]byte(playURLMatches[1]))
 				}
 				year, _ := strconv.ParseInt(intent.Superscript, 10, 64)
 				matchParam := danmaku.InternalMatchParam{
 					Title:   intent.Title,
 					Year:    int(year),
-					MediaId: mediaId,
+					MediaID: mediaID,
 				}
-				match := param.Match(matchParam)
-				utils.DebugLog(danmaku.Iqiyi, fmt.Sprintf("[%s] match [%s]: %v", intent.Title, param.Title, match))
+				match := param.Match(cfg, matchParam)
+				if utils.DebugEnabled() {
+					utils.DebugLog(string(danmaku.Iqiyi), fmt.Sprintf("[%s] match [%s]: %v", intent.Title, param.Title, match))
+				}
 				if !match {
 					continue
 				}
 				if param.Mode == danmaku.Search {
 					m := &danmaku.Media{
-						Id:           mediaId,
+						ID:           mediaID,
 						InternalType: intent.Channel,
 						Platform:     danmaku.Iqiyi,
 						Title:        intent.Title,
@@ -96,60 +107,52 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 					m.MediaType(c)
 					media = append(media, m)
 				} else {
-					if m, e := c.Media(mediaId); e == nil {
+					if m, err := c.Media(ctx, mediaID); err == nil {
 						m.Year = int(year)
 						m.EpisodeCount = len(m.Episodes)
 						media = append(media, m)
 					} else {
-						utils.ErrorLog(danmaku.Iqiyi, e.Error())
+						utils.ErrorLog(string(danmaku.Iqiyi), err.Error())
 					}
 				}
 			}
 			continue
 		}
 		// 过滤非iqiyi平台数据
-		if t.AlbumInfo.SiteId != "iqiyi" {
+		if t.AlbumInfo.SiteID != "iqiyi" || !t.validTemplate() {
 			continue
 		}
-		if !t.validTemplate() {
-			continue
-		}
-		albumMatches := albumRegex.FindStringSubmatch(t.AlbumInfo.PlayUrl)
-		mediaId := ""
+		albumMatches := albumRegex.FindStringSubmatch(t.AlbumInfo.PlayURL)
+		mediaID := ""
 		if len(albumMatches) >= 2 {
-			mediaId = albumMatches[1]
+			mediaID = albumMatches[1]
 		}
 		// Subtitle 是年份
 		year, _ := strconv.ParseInt(t.AlbumInfo.Subtitle, 10, 64)
 		matchParam := danmaku.InternalMatchParam{
 			Title:   t.AlbumInfo.Title,
 			Year:    int(year),
-			MediaId: mediaId,
+			MediaID: mediaID,
 		}
-		match := param.Match(matchParam)
-		utils.DebugLog(danmaku.Iqiyi, fmt.Sprintf("[%s] match [%s]: %v", t.AlbumInfo.Title, param.Title, match))
+		match := param.Match(cfg, matchParam)
+		if utils.DebugEnabled() {
+			utils.DebugLog(string(danmaku.Iqiyi), fmt.Sprintf("[%s] match [%s]: %v", t.AlbumInfo.Title, param.Title, match))
+		}
 		if !match {
 			continue
 		}
 
-		var eps = make([]*danmaku.MediaEpisode, 0, 200)
+		var eps []*danmaku.MediaEpisode
 		if t.AlbumInfo.Videos != nil {
 			// 剧集
-			if len(t.AlbumInfo.Videos) <= 0 {
-				continue
-			}
-			// 匹配 albumId
-			if len(albumMatches) < 2 {
+			if len(t.AlbumInfo.Videos) == 0 || len(albumMatches) < 2 {
 				continue
 			}
 			eps = make([]*danmaku.MediaEpisode, 0, len(t.AlbumInfo.Videos))
-			mediaId = albumMatches[1]
+			mediaID = albumMatches[1]
 			for _, v := range t.AlbumInfo.Videos {
-				epMatches := tvIdRegex.FindStringSubmatch(v.PlayUrl)
-				if len(epMatches) < 2 {
-					continue
-				}
-				if danmaku.InvalidEpTitle(v.Subtitle) {
+				epMatches := tvIDRegex.FindStringSubmatch(v.PlayURL)
+				if len(epMatches) < 2 || danmaku.InvalidEpTitle(v.Subtitle) {
 					continue
 				}
 				// 如果不是数字类型，则可能是花絮一类
@@ -157,28 +160,30 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 					continue
 				}
 				eps = append(eps, &danmaku.MediaEpisode{
-					Id:        epMatches[1],
-					EpisodeId: v.Number,
+					ID:        epMatches[1],
+					EpisodeID: v.Number,
 					Title:     v.Subtitle,
 				})
 			}
 		} else {
 			// 匹配到tvId
-			playUrlMatches := tvIdRegex.FindStringSubmatch(t.AlbumInfo.PlayUrl)
-			if len(playUrlMatches) < 2 {
+			playURLMatches := tvIDRegex.FindStringSubmatch(t.AlbumInfo.PlayURL)
+			if len(playURLMatches) < 2 {
 				continue
 			}
 			// 电影没有albumId 使用的是base64(tvId) 方便在获取详情时区分是albumId还是tvId
-			mediaId = base64.StdEncoding.EncodeToString([]byte(playUrlMatches[1]))
-			eps = append(eps, &danmaku.MediaEpisode{
-				Id:        playUrlMatches[1],
-				EpisodeId: t.AlbumInfo.Title,
-				Title:     t.AlbumInfo.Title,
-			})
+			mediaID = base64.StdEncoding.EncodeToString([]byte(playURLMatches[1]))
+			eps = []*danmaku.MediaEpisode{
+				{
+					ID:        playURLMatches[1],
+					EpisodeID: t.AlbumInfo.Title,
+					Title:     t.AlbumInfo.Title,
+				},
+			}
 		}
 
 		m := &danmaku.Media{
-			Id:           mediaId,
+			ID:           mediaID,
 			InternalType: t.AlbumInfo.Channel,
 			Platform:     danmaku.Iqiyi,
 			Title:        t.AlbumInfo.Title,
@@ -195,71 +200,75 @@ func (c *client) Match(param danmaku.MatchParam) ([]*danmaku.Media, error) {
 	return media, nil
 }
 
-func (c *client) GetDanmaku(id string) ([]*danmaku.StandardDanmaku, error) {
-	tvId, err := strconv.ParseInt(id, 10, 64)
+func (c *Client) GetDanmaku(ctx context.Context, id string) ([]*danmaku.StandardDanmaku, error) {
+	tvID, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return nil, err
 	}
-	baseInfo, err := c.videoBaseInfo(tvId)
+	baseInfo, err := c.videoBaseInfo(ctx, tvID)
 	if err != nil {
 		return nil, err
 	}
-	result := c.scrapeDanmaku(baseInfo, tvId)
-	return result, nil
+	return c.scrapeDanmaku(ctx, baseInfo, tvID), nil
 }
 
-func (c *client) Scrape(idStr string) error {
+func (c *Client) Scrape(ctx context.Context, idStr string) error {
 	// https://www.iqiyi.com/a_15qrt88gex9.html albumId: 15qrt88gex9
-	showId := c.ParseNumber(idStr)
-	if showId > 0 {
-		media, err := c.Media(strconv.FormatInt(showId, 10))
+	showID := c.ParseNumber(idStr)
+	if showID > 0 {
+		media, err := c.Media(ctx, strconv.FormatInt(showID, 10))
 		if err == nil {
 			if len(media.Episodes) < 1 {
-				return fmt.Errorf("get album failed, invalid album id")
+				return errors.New("get album failed, invalid album id")
 			}
 			for _, ep := range media.Episodes {
-				if err := c.scrapeById(ep.Id); err != nil {
-					utils.ErrorLog(danmaku.Iqiyi, fmt.Sprintf("%s scrape failed: %s", ep.Id, err.Error()))
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err := c.scrapeByID(ctx, ep.ID); err != nil {
+					utils.ErrorLog(string(danmaku.Iqiyi), "scrape failed", "epId", ep.ID, "error", err)
 				}
 			}
 			return nil
 		}
 	}
 
-	return c.scrapeById(idStr)
+	return c.scrapeByID(ctx, idStr)
 }
 
-func (c *client) scrapeById(idStr string) error {
+func (c *Client) scrapeByID(ctx context.Context, idStr string) error {
 	// 支持数字tvId
-	tvId, err := strconv.ParseInt(idStr, 10, 64)
+	tvID, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil {
-		tvId = c.ParseNumber(idStr)
-		if tvId <= 0 {
+		tvID = c.ParseNumber(idStr)
+		if tvID <= 0 {
 			return fmt.Errorf("invalid id: %s", idStr)
 		}
 	}
-	utils.DebugLog(danmaku.Iqiyi, fmt.Sprintf("%s tvid: %d", idStr, tvId))
-	baseInfo, err := c.videoBaseInfo(tvId)
+	utils.DebugLog(string(danmaku.Iqiyi), "parsed tvid", "id", idStr, "tvId", tvID)
+	baseInfo, err := c.videoBaseInfo(ctx, tvID)
 	if err != nil {
 		return err
 	}
 
-	path := filepath.Join(config.GetConfig().SavePath, danmaku.Iqiyi, strconv.FormatInt(baseInfo.Data.AlbumId, 10))
+	albumIDStr := strconv.FormatInt(baseInfo.Data.AlbumID, 10)
+	tvIDStr := strconv.FormatInt(baseInfo.Data.TVID, 10)
+	saveDir := filepath.Join(c.manager.Config().SavePath, string(danmaku.Iqiyi), albumIDStr)
 	serializer := &danmaku.SerializerData{
-		EpisodeId:       strconv.FormatInt(baseInfo.Data.TVId, 10),
-		SeasonId:        strconv.FormatInt(baseInfo.Data.AlbumId, 10),
-		DurationInMills: int64(baseInfo.Data.DurationSec * 1000),
+		EpisodeID:       tvIDStr,
+		SeasonID:        albumIDStr,
+		DurationInMills: int64(baseInfo.Data.DurationSec) * 1000,
 		Platform:        danmaku.Iqiyi,
-		FullPath:        path,
-		Filename:        strconv.FormatInt(baseInfo.Data.TVId, 10),
+		FullPath:        saveDir,
+		Filename:        tvIDStr,
 	}
-	if err = danmaku.CheckFile(serializer); err != nil {
+	if err := c.manager.CheckFile(serializer); err != nil {
 		return err
 	}
 
-	serializer.Data = c.scrapeDanmaku(baseInfo, tvId)
+	serializer.Data = c.scrapeDanmaku(ctx, baseInfo, tvID)
 
-	danmaku.WriteFile(serializer)
+	c.manager.WriteFile(serializer)
 
 	return nil
 }

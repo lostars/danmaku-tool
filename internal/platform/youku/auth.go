@@ -1,76 +1,102 @@
 package youku
 
 import (
+	"context"
 	"crypto/md5"
-	"danmaku-tool/internal/utils"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
-	"strings"
+	"strconv"
 	"time"
+
+	"danmaku-tool/internal/utils"
 )
 
-func (c *client) refreshToken() error {
+func (c *Client) refreshToken(ctx context.Context) error {
 	// cna https://log.mmstat.com/eg.js etag "C2CHIZvOsxUCAQAAAADMJgVh"
-	cnaUrl := "https://log.mmstat.com/eg.js"
-	cnaReq, _ := http.NewRequest(http.MethodGet, cnaUrl, nil)
-	cnaResp, e := c.DoReq(cnaReq)
-	if e != nil {
-		return e
+	const cnaURL = "https://log.mmstat.com/eg.js"
+	cnaReq, err := http.NewRequestWithContext(ctx, http.MethodGet, cnaURL, nil)
+	if err != nil {
+		return err
 	}
-	defer utils.SafeClose(cnaResp.Body)
+	cnaResp, err := c.DoReq(cnaReq)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		utils.DrainBody(cnaResp.Body)
+		_ = cnaResp.Body.Close()
+	}()
 	if cnaResp.StatusCode != http.StatusOK {
 		return fmt.Errorf("refresh token wrong status: %s", cnaResp.Status)
 	}
 	etags := cnaResp.Header.Values("etag")
 	if len(etags) < 1 {
-		return fmt.Errorf("refresh token not etag header")
+		return errors.New("refresh token not etag header")
 	}
-	c.cna = etags[0]
+	cna := etags[0]
 
-	api := "https://acs.youku.com/h5/mtop.com.youku.aplatform.weakget/1.0/?jsv=2.5.1&appKey=24679788"
-	req, _ := http.NewRequest(http.MethodGet, api, nil)
-	req.Header.Set("cookie", "cna="+c.cna)
+	const api = "https://acs.youku.com/h5/mtop.com.youku.aplatform.weakget/1.0/?jsv=2.5.1&appKey=24679788"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("cookie", "cna="+cna)
 	resp, err := c.DoReq(req)
 	if err != nil {
 		return err
 	}
-	defer utils.SafeClose(resp.Body)
+	defer func() {
+		utils.DrainBody(resp.Body)
+		_ = resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("refresh token get ticket wrong status: %s", cnaResp.Status)
+		return fmt.Errorf("refresh token get ticket wrong status: %s", resp.Status)
 	}
 	cookies := resp.Header.Values("set-cookie")
 	if len(cookies) < 2 {
-		return fmt.Errorf("refresh token get ticket no set-cookie header")
+		return errors.New("refresh token get ticket no set-cookie header")
 	}
-	var tkOk, encOk bool
+	var (
+		token, tokenEnc string
+		tkOk, encOk     bool
+	)
 	for _, cookie := range cookies {
-		tkMatches := tkRegex.FindStringSubmatch(cookie)
-		if len(tkMatches) > 1 {
-			c.token = tkMatches[1]
+		if tkMatches := tkRegex.FindStringSubmatch(cookie); len(tkMatches) > 1 {
+			token = tkMatches[1]
 			tkOk = true
 		}
-		encTkMatches := encTkRegex.FindStringSubmatch(cookie)
-		if len(encTkMatches) > 1 {
-			c.tokenEnc = encTkMatches[1]
+		if encTkMatches := encTkRegex.FindStringSubmatch(cookie); len(encTkMatches) > 1 {
+			tokenEnc = encTkMatches[1]
 			encOk = true
 		}
 	}
 	if !tkOk || !encOk {
-		return fmt.Errorf("refresh token fail to get tickets")
+		return errors.New("refresh token fail to get tickets")
 	}
+
+	c.tokens.Store(&authTokens{
+		token:    token,
+		tokenEnc: tokenEnc,
+		cna:      cna,
+	})
 	return nil
 }
 
-var tkRegex = regexp.MustCompile(`_m_h5_tk=([a-z0-9]{32}_[0-9]{13});`)
-var encTkRegex = regexp.MustCompile(`_m_h5_tk_enc=([a-z0-9]{32});`)
+var (
+	tkRegex    = regexp.MustCompile(`_m_h5_tk=([a-z0-9]{32}_[0-9]{13});`)
+	encTkRegex = regexp.MustCompile(`_m_h5_tk_enc=([a-z0-9]{32});`)
+)
 
-const salt = "MkmC9SoIw6xCkSKHhJ7b5D2r51kBiREr"
-const tokenExpireInHours = 1
+const (
+	salt               = "MkmC9SoIw6xCkSKHhJ7b5D2r51kBiREr"
+	tokenExpireInHours = 1
+)
 
 func generateTokenSign(token, t, appKey, data string) string {
 	tokenPart := token
@@ -78,50 +104,48 @@ func generateTokenSign(token, t, appKey, data string) string {
 		tokenPart = token[:32]
 	}
 
-	parts := []string{tokenPart, t, appKey, data}
-	s := strings.Join(parts, "&")
-
-	h := md5.New()
-	_, _ = io.WriteString(h, s)
-	return fmt.Sprintf("%x", h.Sum(nil))
+	sum := md5.Sum([]byte(tokenPart + "&" + t + "&" + appKey + "&" + data))
+	return hex.EncodeToString(sum[:])
 }
 
 func signPayload() (string, string) {
-	msgMap := map[string]interface{}{
-		"pid":   0,
-		"ctype": 10004,
-		"sver":  "3.1.0",
-		"cver":  "v1.0",
-		"ctime": time.Now().UnixMilli(),
-		//"guid":   cna,
-		//"vid": vid,
-		//"mat":    mat,
+	msgMap := map[string]any{
+		"pid":    0,
+		"ctype":  10004,
+		"sver":   "3.1.0",
+		"cver":   "v1.0",
+		"ctime":  time.Now().UnixMilli(),
 		"mcount": 1,
 		"type":   1,
 	}
 	msgJSON, _ := json.Marshal(msgMap)
-	// "msg": "", "sign": ""
 	msg := base64.StdEncoding.EncodeToString(msgJSON)
 
-	h := md5.New()
-	_, _ = io.WriteString(h, msg+salt)
-	return msg, fmt.Sprintf("%x", h.Sum(nil))
+	sum := md5.Sum([]byte(msg + salt))
+	return msg, hex.EncodeToString(sum[:])
 }
 
-func (c *client) setReq(req *http.Request) {
+func (c *Client) setReq(req *http.Request, tk *authTokens) {
 	req.Header.Set("content-type", "application/x-www-form-urlencoded")
-	req.Header.Set("cookie", fmt.Sprintf("_m_h5_tk=%s;_m_h5_tk_enc=%s;cna=%s", c.token, c.tokenEnc, c.cna))
+	req.Header.Set("cookie", fmt.Sprintf("_m_h5_tk=%s;_m_h5_tk_enc=%s;cna=%s", tk.token, tk.tokenEnc, tk.cna))
 }
 
-func (c *client) sign(params map[string]interface{}, api apiInfo) (url.Values, string, error) {
-	msg, sign := signPayload()
+func (c *Client) sign(params map[string]any, api apiInfo) (url.Values, string, *authTokens, error) {
+	tk := c.tokens.Load()
+	if tk == nil {
+		return nil, "", nil, errors.New("youku tokens not initialized")
+	}
 
+	msg, sign := signPayload()
 	params["msg"] = msg
 	params["sign"] = sign
-	payload, _ := json.Marshal(params)
+	payload, err := json.Marshal(params)
+	if err != nil {
+		return nil, "", nil, err
+	}
 
-	t := fmt.Sprintf("%d", time.Now().UnixMilli())
-	tokenSign := generateTokenSign(c.token, t, api.key, string(payload))
+	t := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	tokenSign := generateTokenSign(tk.token, t, api.key, string(payload))
 
 	urlParams := url.Values{
 		"jsv":      {"2.6.1"},
@@ -135,7 +159,7 @@ func (c *client) sign(params map[string]interface{}, api apiInfo) (url.Values, s
 		"timeout":  {"20000"},
 	}
 
-	return urlParams, string(payload), nil
+	return urlParams, string(payload), tk, nil
 }
 
 var (

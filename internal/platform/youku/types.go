@@ -1,19 +1,21 @@
 package youku
 
 import (
-	"danmaku-tool/internal/danmaku"
 	"regexp"
 	"strings"
+
+	"danmaku-tool/internal/danmaku"
 )
 
-var videoRegex = regexp.MustCompile(`<script>window\.__INITIAL_DATA__\s=(\{.*});</script>`)
-var pageRegex = regexp.MustCompile(`<script>window\.__PAGE_CONF__\s=(\{.*});`)
-var matchVIDRegex = regexp.MustCompile(`/v_show/id_([a-zA-Z0-9=]+)\.html`)
-
-var blacklistRegex = regexp.MustCompile(`短剧`)
-var blacklistCatsRegex = regexp.MustCompile(`游戏|文化`)
-var yearMatchRegex = regexp.MustCompile(`\s(\d{4})\s·`)
-var blacklistTitleRegex = regexp.MustCompile(`幕后|赏析|解析|解读|剖析|揭秘|音频|观影指南`)
+var (
+	videoRegex          = regexp.MustCompile(`<script>window\.__INITIAL_DATA__\s=(\{.*});</script>`)
+	pageRegex           = regexp.MustCompile(`<script>window\.__PAGE_CONF__\s=(\{.*});`)
+	matchVIDRegex       = regexp.MustCompile(`/v_show/id_([a-zA-Z0-9=]+)\.html`)
+	blacklistRegex      = regexp.MustCompile(`短剧`)
+	blacklistCatsRegex  = regexp.MustCompile(`游戏|文化`)
+	yearMatchRegex      = regexp.MustCompile(`\s(\d{4})\s·`)
+	blacklistTitleRegex = regexp.MustCompile(`幕后|赏析|解析|解读|剖析|揭秘|音频|观影指南`)
+)
 
 type APIResult struct {
 	API  string `json:"api"`
@@ -34,20 +36,19 @@ type APIResult struct {
 		} `json:"nodes"`
 		Level int `json:"level"`
 	} `json:"data"`
-	TraceId string   `json:"traceId"`
+	TraceID string   `json:"traceId"`
 	V       string   `json:"v"`
 	Ret     []string `json:"ret"`
 }
 
-func (c *client) Type(internalType string) danmaku.MediaType {
-	switch internalType {
-	case "2":
+func (c *Client) Type(internalType string) danmaku.MediaType {
+	if internalType == "2" {
 		return danmaku.Movie
 	}
 	return danmaku.Series
 }
 
-func (c *client) TypeDesc(internalType string) string {
+func (c *Client) TypeDesc(internalType string) string {
 	return typeDescMap[internalType]
 }
 
@@ -64,13 +65,13 @@ type NodeData struct {
 	HasYouku       int    `json:"hasYouku"`
 	SourceName     string `json:"sourceName"` // 来源 优酷/腾讯 ...
 	IsTrailer      int    `json:"isTrailer"`
-	RealShowId     string `json:"realShowId"`     // showId
+	RealShowID     string `json:"realShowId"`     // showId
 	EpisodeTotal   int    `json:"episodeTotal"`   // ep数量
 	MediaCompleted int    `json:"mediaCompleted"` // 是否完结
 	TempTitle      string `json:"tempTitle"`
-	ThumbUrl       string `json:"thumbUrl"`
+	ThumbURL       string `json:"thumbUrl"`
 	Info           string `json:"info"`
-	CateId         int    `json:"cateId"`
+	CateID         int    `json:"cateId"`
 	Cats           string `json:"cats"` // 分类
 
 	PosterDTO struct {
@@ -88,10 +89,10 @@ type NodeData struct {
 	// ep info
 	ShowVideoStage string `json:"showVideoStage"` // 1 第几集
 	Seconds        string `json:"seconds"`        // 时长 秒
-	VideoId        string `json:"videoId"`        // 视频字符串id
+	VideoID        string `json:"videoId"`        // 视频字符串id
 	VID            string `json:"vid"`            // 视频数字id
 	Title          string `json:"title"`          // "仙剑奇侠传三 01"
-	OrderId        int    `json:"orderId"`        // 排序id
+	OrderID        int    `json:"orderId"`        // 排序id
 }
 
 func (a *APIResult) success() bool {
@@ -130,10 +131,10 @@ type DanmakuPropertyResult struct {
 	Color      int `json:"color"` // int颜色
 }
 
-type VideoInfoFromHtml struct {
+type VideoInfoFromHTML struct {
 	Title          string `json:"title"` // "仙剑奇侠传 第一部 01"
 	IsShow         bool   `json:"isShow"`
-	ShowId         string `json:"showId"`
+	ShowID         string `json:"showId"`
 	ShowName       string `json:"showname"`       // "仙剑奇侠传 第一部"
 	Seconds        string `json:"seconds"`        // 秒数字符串
 	Unit           string `json:"unit"`           // 集
@@ -142,8 +143,8 @@ type VideoInfoFromHtml struct {
 	Completed      int    `json:"completed"`      // 是否完结
 }
 
-type ShowInfoFromHtml struct {
-	CateId  int `json:"cateId"`
+type ShowInfoFromHTML struct {
+	CateID  int `json:"cateId"`
 	PageMap struct {
 		Extra struct {
 			ShowCategory string `json:"showCategory"`
@@ -159,7 +160,7 @@ type ShowInfoFromHtml struct {
 			Type     int    `json:"type"`
 			TypeName string `json:"typeName"`
 			ItemList []struct {
-				Id          int64  `json:"id"`           // vid 数字id
+				ID          int64  `json:"id"`           // vid 数字id
 				ActionValue string `json:"action_value"` // vid 字符串
 				Title       string `json:"title"`        // 司藤 第1集
 				StageIndex  int    `json:"stageIndex"`   // 2 编号
